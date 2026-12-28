@@ -1000,7 +1000,7 @@ async def on_message(message: discord.Message):
             reason = None
 
             # Match Discord invites with or without a protocol or www prefix.
-            invite_pattern = r"(?:https?://)?(?:www\\.)?(?:discord\\.gg|discord(?:app)?\\.com/invite)/[a-z0-9-]+"
+            invite_pattern = r"(?:https?://)?(?:www\.)?(?:discord\.gg|discord(?:app)?\.com/invite)/[a-z0-9-]+"
             if cfg["block_invites"] and re.search(invite_pattern, content, flags=re.IGNORECASE):
                 reason = "Discord invite links are not allowed."
 
