@@ -278,7 +278,10 @@ async def on_message(message: discord.Message):
             return
 
     if message.content.startswith("!"):
-        command_name = message.content[1:].split(maxsplit=1)[0].lower()
+        parts = message.content[1:].split(maxsplit=1)
+        if not parts:
+            return
+        command_name = parts[0].lower()
         row = db.execute(
             "SELECT response FROM custom_commands WHERE guild_id = ? AND name = ?",
             (message.guild.id, command_name),
