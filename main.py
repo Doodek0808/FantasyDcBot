@@ -999,9 +999,14 @@ async def on_message(message: discord.Message):
             content = (message.content or "").casefold()
             reason = None
 
-            # Match Discord invites with or without a protocol or www prefix.
-            invite_pattern = r"(?:https?://)?(?:www\.)?(?:discord\.gg|discord(?:app)?\.com/invite)/[a-z0-9-]+"
-            if cfg["block_invites"] and re.search(invite_pattern, content, flags=re.IGNORECASE):
+            # Normalize common invite obfuscation before checking. This catches
+            # links with spaces or dashes inserted into the domain/path.
+            normalized_content = re.sub(r"[\s-]+", "", content)
+
+            # Match discord.gg/code and discord.com/invite/code, including
+            # links written without a protocol or www prefix.
+            invite_pattern = r"(?:https?://)?(?:www\.)?(?:discord\.gg|discord(?:app)?\.com/invite)/[a-z0-9]+"
+            if cfg["block_invites"] and re.search(invite_pattern, normalized_content, flags=re.IGNORECASE):
                 reason = "Discord invite links are not allowed."
 
             # Phrases are stored one per line. splitlines() correctly reads them back.
