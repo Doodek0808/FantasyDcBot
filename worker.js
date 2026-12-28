@@ -1,7 +1,7 @@
 const J=(v,s=200,h={})=>new Response(JSON.stringify(v),{status:s,headers:{"content-type":"application/json","cache-control":"no-store",...h}});
 const E=new TextEncoder(), token=()=>{let a=new Uint8Array(32);crypto.getRandomValues(a);return btoa(String.fromCharCode(...a)).replace(/[+/=]/g,"x")};
 const get=async(e,k,d)=>{let v=await e.CONFIG.get(k);try{return v?JSON.parse(v):d}catch{return d}}, put=(e,k,v)=>e.CONFIG.put(k,JSON.stringify(v));
-async function hash(p,s=token()){let k=await crypto.subtle.importKey("raw",E.encode(p),"PBKDF2",false,["deriveBits"]);let b=await crypto.subtle.deriveBits({name:"PBKDF2",salt:E.encode(s),iterations:180000,hash:"SHA-256"},k,256);return {salt:s,hash:btoa(String.fromCharCode(...new Uint8Array(b)))}}
+async function hash(p,s=token()){let k=await crypto.subtle.importKey("raw",E.encode(p),"PBKDF2",false,["deriveBits"]);let b=await crypto.subtle.deriveBits({name:"PBKDF2",salt:E.encode(s),iterations:100000,hash:"SHA-256"},k,256);return {salt:s,hash:btoa(String.fromCharCode(...new Uint8Array(b)))}}
 async function verify(p,u){if(!u)return false;let h=await hash(p,u.salt);return h.hash===u.hash}
 const cookie=t=>"fantasy_session="+t+"; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=86400";
 async function auth(req,e){let t=(req.headers.get("Cookie")||"").split(";").map(x=>x.trim()).find(x=>x.startsWith("fantasy_session="))?.slice(16);if(!t)return null;let s=await get(e,"s:"+t,null);return s&&s.exp>Date.now()?s:null}
