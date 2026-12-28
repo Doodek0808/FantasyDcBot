@@ -960,9 +960,12 @@ async def automod(interaction: discord.Interaction, enabled: bool, block_invites
 @app_commands.checks.has_permissions(manage_guild=True)
 async def automod_word(interaction: discord.Interaction, word: str):
     cfg = get_settings(interaction.guild.id)
-    words = [item for item in cfg["blocked_words"].split("\n") if item]
-    if word.lower() not in words:
-        words.append(word.lower())
+    clean_word = word.strip().casefold()
+    if not clean_word:
+        return await interaction.response.send_message("Enter a word or phrase to block.", ephemeral=True)
+    words = [item.strip().casefold() for item in (cfg["blocked_words"] or "").splitlines() if item.strip()]
+    if clean_word not in words:
+        words.append(clean_word)
     db.execute("UPDATE guild_settings SET blocked_words = ? WHERE guild_id = ?", ("\n".join(words), interaction.guild.id))
     db.commit()
     _settings_cache.pop(interaction.guild.id, None)
@@ -987,23 +990,49 @@ async def on_message(message: discord.Message):
     # Ignore bot/webhook traffic before doing any database work.
     if message.author.bot or message.webhook_id is not None or not message.guild:
         return
+
     cfg = get_settings(message.guild.id)
-    if cfg["automod_enabled"]:
-        content = message.content.lower()
-        reason = None
-        if cfg["block_invites"] and re.search(r"(discord\\.gg/|discord(app)?\\.com/invite/)", content):
-            reason = "Discord invite links are not allowed."
-        blocked_words = [word for word in cfg["blocked_words"].split("\\n") if word]
-        if not reason and any(word in content for word in blocked_words):
-            reason = "Your message contains a blocked word or phrase."
-        if reason:
-            try:
-                await message.delete()
-                await message.channel.send(f"{message.author.mention} {reason}", delete_after=5)
-                await log_action(message.guild, f"AutoMod removed a message from {message.author} in {message.channel.mention}.")
-            except discord.Forbidden:
-                pass
-            return
+    if cfg["automod_enabled"] and isinstance(message.author, discord.Member):
+        # Moderators and administrators are exempt from automatic message filtering.
+        perms = message.author.guild_permissions
+        if not (perms.manage_messages or perms.manage_guild or perms.administrator):
+            content = (message.content or "").casefold()
+            reason = None
+
+            # Match Discord invites with or without a protocol or www prefix.
+            invite_pattern = r"(?:https?://)?(?:www\\.)?(?:discord\\.gg|discord(?:app)?\\.com/invite)/[a-z0-9-]+"
+            if cfg["block_invites"] and re.search(invite_pattern, content, flags=re.IGNORECASE):
+                reason = "Discord invite links are not allowed."
+
+            # Phrases are stored one per line. splitlines() correctly reads them back.
+            blocked_words = [
+                item.strip().casefold()
+                for item in (cfg["blocked_words"] or "").splitlines()
+                if item.strip()
+            ]
+            if not reason and any(phrase in content for phrase in blocked_words):
+                reason = "Your message contains a blocked word or phrase."
+
+            if reason:
+                try:
+                    await message.delete()
+                    await message.channel.send(
+                        f"{message.author.mention} {reason}",
+                        delete_after=5,
+                        allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+                    )
+                    await log_action(
+                        message.guild,
+                        f"AutoMod removed a message from {message.author} in {message.channel.mention}. Reason: {reason}",
+                    )
+                except discord.Forbidden:
+                    print(
+                        f"AutoMod could not remove a message in #{message.channel}: "
+                        "the bot is missing Manage Messages or channel access."
+                    )
+                except discord.HTTPException as exc:
+                    print(f"AutoMod Discord API error: {exc!r}")
+                return
 
     # Avoid a database lookup for every ordinary message when no automation exists.
     if message.content and db.execute(
