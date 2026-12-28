@@ -71,10 +71,20 @@ CREATE TABLE IF NOT EXISTS custom_automations (
 db.commit()
 
 
+# Cache frequently-read settings so every Discord message does not trigger SQLite writes.
+_settings_cache = {}
+
 def get_settings(guild_id: int):
-    db.execute("INSERT OR IGNORE INTO guild_settings (guild_id) VALUES (?)", (guild_id,))
-    db.commit()
-    return db.execute("SELECT * FROM guild_settings WHERE guild_id = ?", (guild_id,)).fetchone()
+    cached = _settings_cache.get(guild_id)
+    if cached is not None:
+        return cached
+    row = db.execute("SELECT * FROM guild_settings WHERE guild_id = ?", (guild_id,)).fetchone()
+    if row is None:
+        db.execute("INSERT OR IGNORE INTO guild_settings (guild_id) VALUES (?)", (guild_id,))
+        db.commit()
+        row = db.execute("SELECT * FROM guild_settings WHERE guild_id = ?", (guild_id,)).fetchone()
+    _settings_cache[guild_id] = row
+    return row
 
 
 async def log_action(guild: discord.Guild, text: str):
@@ -105,7 +115,14 @@ class FantasyBot(commands.Bot):
         self.add_view(TicketCloseView())
 
 
-bot = FantasyBot(command_prefix="!", intents=intents)
+# Avoid downloading and caching every server member during startup. This can overwhelm
+# small shared hosting CPU limits on larger Discord servers.
+bot = FantasyBot(
+    command_prefix="!",
+    intents=intents,
+    chunk_guilds_at_startup=False,
+    member_cache_flags=discord.MemberCacheFlags.from_intents(intents),
+)
 
 # Persistent ticket system
 db.executescript("""
@@ -886,6 +903,7 @@ async def automod(interaction: discord.Interaction, enabled: bool, block_invites
         (interaction.guild.id, int(enabled), int(block_invites)),
     )
     db.commit()
+    _settings_cache.pop(interaction.guild.id, None)
     await interaction.response.send_message(
         f"AutoMod {'enabled' if enabled else 'disabled'}; invite blocking {'on' if block_invites else 'off'}.",
         ephemeral=True,
@@ -901,6 +919,7 @@ async def automod_word(interaction: discord.Interaction, word: str):
         words.append(word.lower())
     db.execute("UPDATE guild_settings SET blocked_words = ? WHERE guild_id = ?", ("\n".join(words), interaction.guild.id))
     db.commit()
+    _settings_cache.pop(interaction.guild.id, None)
     await interaction.response.send_message(f"Added blocked phrase: {word}", ephemeral=True)
 
 
@@ -913,12 +932,14 @@ async def set_mod_log(interaction: discord.Interaction, channel: discord.TextCha
         (interaction.guild.id, channel.id),
     )
     db.commit()
+    _settings_cache.pop(interaction.guild.id, None)
     await interaction.response.send_message(f"Logs will be sent to {channel.mention}.", ephemeral=True)
 
 
 @bot.event
 async def on_message(message: discord.Message):
-    if message.author.bot or not message.guild:
+    # Ignore bot/webhook traffic before doing any database work.
+    if message.author.bot or message.webhook_id is not None or not message.guild:
         return
     cfg = get_settings(message.guild.id)
     if cfg["automod_enabled"]:
@@ -938,17 +959,23 @@ async def on_message(message: discord.Message):
                 pass
             return
 
-    row = db.execute(
-        "SELECT action,value FROM custom_automations WHERE guild_id=? AND lower(trigger_text)=lower(?)",
-        (message.guild.id, message.content.strip())
-    ).fetchone()
+    # Avoid a database lookup for every ordinary message when no automation exists.
+    if message.content and db.execute(
+        "SELECT 1 FROM custom_automations WHERE guild_id=? LIMIT 1", (message.guild.id,)
+    ).fetchone():
+        row = db.execute(
+            "SELECT action,value FROM custom_automations WHERE guild_id=? AND lower(trigger_text)=lower(?)",
+            (message.guild.id, message.content.strip())
+        ).fetchone()
+    else:
+        row = None
     if row:
         try:
             await run_exact_automation(message, row["action"], row["value"])
         except Exception as exc:
             print(f"Exact phrase automation failed: {exc!r}")
 
-    if message.content.startswith("!"):
+    if message.content.startswith("!") and len(message.content) <= 2000:
         parts = message.content[1:].split(maxsplit=1)
         if parts:
             command_name = parts[0].lower()
