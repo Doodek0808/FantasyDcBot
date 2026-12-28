@@ -124,13 +124,17 @@ bot = FantasyBot(
     member_cache_flags=discord.MemberCacheFlags.from_intents(intents),
 )
 
-# Persistent ticket system
-db.executescript("""
+# Persistent ticket system.
+# Use separate execute calls rather than executescript so a stray comment or
+# formatting character can never be interpreted as part of a SQL script.
+db.execute("""
 CREATE TABLE IF NOT EXISTS ticket_settings (
     guild_id INTEGER PRIMARY KEY,
     panel_channel_id INTEGER NOT NULL,
     support_role_id INTEGER
-);
+)
+""")
+db.execute("""
 CREATE TABLE IF NOT EXISTS tickets (
     channel_id INTEGER PRIMARY KEY,
     guild_id INTEGER NOT NULL,
@@ -138,14 +142,15 @@ CREATE TABLE IF NOT EXISTS tickets (
     status TEXT NOT NULL DEFAULT 'open',
     created_at TEXT NOT NULL,
     ticket_type TEXT NOT NULL DEFAULT 'support'
-);
-
+)
+""")
+db.execute("""
 CREATE TABLE IF NOT EXISTS ticket_roles (
     guild_id INTEGER NOT NULL,
     role_id INTEGER NOT NULL,
     access TEXT NOT NULL CHECK(access IN ('manager','support')),
     PRIMARY KEY (guild_id, role_id, access)
-);
+)
 """)
 db.commit()
 
