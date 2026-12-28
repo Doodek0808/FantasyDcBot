@@ -3,6 +3,10 @@ import re
 import sqlite3
 from datetime import datetime, timezone, timedelta
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 import discord
 from discord import app_commands
 from discord.ext import commands
