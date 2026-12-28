@@ -10,7 +10,6 @@ load_dotenv()
 import discord
 from discord import app_commands
 from discord.ext import commands
-from panel_bridge import PanelBridge
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 GUILD_ID = os.getenv("GUILD_ID")
@@ -97,13 +96,11 @@ class FantasyBot(commands.Bot):
 
 
 bot = FantasyBot(command_prefix="!", intents=intents)
-panel_bridge = PanelBridge(bot, db, get_settings)
 
 
 @bot.event
 async def on_ready():
     print(f"Fantasy Bot online as {bot.user} ({bot.user.id})")
-    await panel_bridge.start()
 
 
 @bot.tree.command(name="ping", description="Check bot latency.")
