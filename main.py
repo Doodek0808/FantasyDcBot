@@ -1,29 +1,73 @@
 import os
 import re
-import asyncio
+import sqlite3
 from datetime import datetime, timezone, timedelta
 
 import discord
 from discord import app_commands
 from discord.ext import commands
-from pymongo import AsyncMongoClient
 
 TOKEN = os.getenv("DISCORD_TOKEN")
-MONGO_URI = os.getenv("MONGO_URI")
 GUILD_ID = os.getenv("GUILD_ID")
+DB_PATH = os.getenv("DATABASE_PATH", "fantasy_bot.db")
 
-if not TOKEN or not MONGO_URI:
-    raise RuntimeError("Set DISCORD_TOKEN and MONGO_URI in your hosting environment.")
+if not TOKEN:
+    raise RuntimeError("Set DISCORD_TOKEN in your hosting environment.")
 
-mongo = AsyncMongoClient(MONGO_URI)
-db = mongo["fantasy_bot"]
-settings_db = db["guild_settings"]
-warnings_db = db["warnings"]
-custom_db = db["custom_commands"]
+db = sqlite3.connect(DB_PATH)
+db.row_factory = sqlite3.Row
+db.execute("""
+CREATE TABLE IF NOT EXISTS guild_settings (
+    guild_id INTEGER PRIMARY KEY,
+    automod_enabled INTEGER NOT NULL DEFAULT 1,
+    block_invites INTEGER NOT NULL DEFAULT 1,
+    blocked_words TEXT NOT NULL DEFAULT '',
+    log_channel_id INTEGER
+)
+""")
+db.execute("""
+CREATE TABLE IF NOT EXISTS warnings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    moderator_id INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL
+)
+""")
+db.execute("""
+CREATE TABLE IF NOT EXISTS custom_commands (
+    guild_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    response TEXT NOT NULL,
+    created_by INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, name)
+)
+""")
+db.commit()
+
+
+def get_settings(guild_id: int):
+    db.execute("INSERT OR IGNORE INTO guild_settings (guild_id) VALUES (?)", (guild_id,))
+    db.commit()
+    return db.execute("SELECT * FROM guild_settings WHERE guild_id = ?", (guild_id,)).fetchone()
+
+
+async def log_action(guild: discord.Guild, text: str):
+    cfg = get_settings(guild.id)
+    channel_id = cfg["log_channel_id"]
+    channel = guild.get_channel(channel_id) if channel_id else None
+    if channel:
+        try:
+            await channel.send(text)
+        except discord.HTTPException:
+            pass
+
 
 intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
+
 
 class FantasyBot(commands.Bot):
     async def setup_hook(self):
@@ -34,48 +78,32 @@ class FantasyBot(commands.Bot):
         else:
             await self.tree.sync()
 
+
 bot = FantasyBot(command_prefix="!", intents=intents)
 
-async def settings_for(guild_id):
-    defaults = {
-        "_id": guild_id,
-        "automod_enabled": True,
-        "block_invites": True,
-        "blocked_words": [],
-        "log_channel_id": None,
-    }
-    await settings_db.update_one({"_id": guild_id}, {"$setOnInsert": defaults}, upsert=True)
-    return await settings_db.find_one({"_id": guild_id})
-
-async def log_action(guild, text):
-    cfg = await settings_for(guild.id)
-    channel_id = cfg.get("log_channel_id")
-    channel = guild.get_channel(channel_id) if channel_id else None
-    if channel:
-        try:
-            await channel.send(text)
-        except discord.HTTPException:
-            pass
 
 @bot.event
 async def on_ready():
     print(f"Fantasy Bot online as {bot.user} ({bot.user.id})")
 
+
 @bot.tree.command(name="ping", description="Check bot latency.")
 async def ping(interaction: discord.Interaction):
     await interaction.response.send_message(f"Pong! {round(bot.latency * 1000)}ms", ephemeral=True)
 
+
 @bot.tree.command(name="server", description="Show server information.")
 async def server(interaction: discord.Interaction):
-    g = interaction.guild
-    if not g:
+    guild = interaction.guild
+    if not guild:
         return await interaction.response.send_message("Use this in a server.", ephemeral=True)
-    e = discord.Embed(title=g.name, color=discord.Color.blurple())
-    e.add_field(name="Members", value=str(g.member_count or "Unknown"))
-    e.add_field(name="Created", value=discord.utils.format_dt(g.created_at, "D"))
-    if g.icon:
-        e.set_thumbnail(url=g.icon.url)
-    await interaction.response.send_message(embed=e)
+    embed = discord.Embed(title=guild.name, color=discord.Color.blurple())
+    embed.add_field(name="Members", value=str(guild.member_count or "Unknown"))
+    embed.add_field(name="Created", value=discord.utils.format_dt(guild.created_at, "D"))
+    if guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+    await interaction.response.send_message(embed=embed)
+
 
 @bot.tree.command(name="clear", description="Delete up to 100 recent messages.")
 @app_commands.checks.has_permissions(manage_messages=True)
@@ -87,6 +115,7 @@ async def clear(interaction: discord.Interaction, amount: app_commands.Range[int
     await interaction.followup.send(f"Deleted {len(deleted)} messages.", ephemeral=True)
     await log_action(interaction.guild, f"Cleared {len(deleted)} messages in {interaction.channel.mention} by {interaction.user}.")
 
+
 @bot.tree.command(name="kick", description="Kick a member.")
 @app_commands.checks.has_permissions(kick_members=True)
 async def kick(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason provided"):
@@ -95,6 +124,7 @@ async def kick(interaction: discord.Interaction, member: discord.Member, reason:
     await member.kick(reason=reason)
     await interaction.response.send_message(f"Kicked {member}.")
     await log_action(interaction.guild, f"{member} was kicked by {interaction.user}. Reason: {reason}")
+
 
 @bot.tree.command(name="ban", description="Ban a member.")
 @app_commands.checks.has_permissions(ban_members=True)
@@ -105,6 +135,7 @@ async def ban(interaction: discord.Interaction, member: discord.Member, reason: 
     await interaction.response.send_message(f"Banned {member}.")
     await log_action(interaction.guild, f"{member} was banned by {interaction.user}. Reason: {reason}")
 
+
 @bot.tree.command(name="timeout", description="Timeout a member.")
 @app_commands.checks.has_permissions(moderate_members=True)
 async def timeout(interaction: discord.Interaction, member: discord.Member, minutes: app_commands.Range[int, 1, 40320], reason: str = "No reason provided"):
@@ -114,29 +145,37 @@ async def timeout(interaction: discord.Interaction, member: discord.Member, minu
     await interaction.response.send_message(f"Timed out {member.mention} for {minutes} minutes.")
     await log_action(interaction.guild, f"{member} timed out by {interaction.user} for {minutes} minutes. Reason: {reason}")
 
+
 @bot.tree.command(name="warn", description="Save a warning for a member.")
 @app_commands.checks.has_permissions(moderate_members=True)
 async def warn(interaction: discord.Interaction, member: discord.Member, reason: str):
-    await warnings_db.insert_one({
-        "guild_id": interaction.guild.id,
-        "user_id": member.id,
-        "moderator_id": interaction.user.id,
-        "reason": reason,
-        "created_at": datetime.now(timezone.utc),
-    })
+    db.execute(
+        "INSERT INTO warnings (guild_id, user_id, moderator_id, reason, created_at) VALUES (?, ?, ?, ?, ?)",
+        (interaction.guild.id, member.id, interaction.user.id, reason, datetime.now(timezone.utc).isoformat()),
+    )
+    db.commit()
     await interaction.response.send_message(f"Warned {member.mention}.", ephemeral=True)
     await log_action(interaction.guild, f"{member.mention} warned by {interaction.user.mention}. Reason: {reason}")
+
 
 @bot.tree.command(name="warnings", description="View a member's warnings.")
 @app_commands.checks.has_permissions(moderate_members=True)
 async def warnings(interaction: discord.Interaction, member: discord.Member):
-    rows = await warnings_db.find({"guild_id": interaction.guild.id, "user_id": member.id}).sort("created_at", -1).to_list(length=10)
+    rows = db.execute(
+        "SELECT reason, created_at FROM warnings WHERE guild_id = ? AND user_id = ? ORDER BY id DESC LIMIT 10",
+        (interaction.guild.id, member.id),
+    ).fetchall()
     if not rows:
         return await interaction.response.send_message("No warnings found.", ephemeral=True)
-    lines = [f"{i}. {r['reason']} (<t:{int(r['created_at'].timestamp())}:R>)" for i, r in enumerate(rows, 1)]
+    lines = []
+    for index, row in enumerate(rows, 1):
+        stamp = int(datetime.fromisoformat(row["created_at"]).timestamp())
+        lines.append(f"{index}. {row['reason']} (<t:{stamp}:R>)")
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
+
 custom = app_commands.Group(name="custom", description="Manage custom text commands.")
+
 
 @custom.command(name="add", description="Create a custom !command.")
 @app_commands.checks.has_permissions(manage_guild=True)
@@ -144,71 +183,90 @@ async def custom_add(interaction: discord.Interaction, name: str, response: str)
     name = re.sub(r"[^a-z0-9_-]", "", name.lower())[:32]
     if not name:
         return await interaction.response.send_message("Use letters, numbers, underscore or hyphen.", ephemeral=True)
-    await custom_db.update_one(
-        {"guild_id": interaction.guild.id, "name": name},
-        {"$set": {"response": response, "created_by": interaction.user.id}},
-        upsert=True,
+    db.execute(
+        "INSERT INTO custom_commands (guild_id, name, response, created_by) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(guild_id, name) DO UPDATE SET response = excluded.response, created_by = excluded.created_by",
+        (interaction.guild.id, name, response, interaction.user.id),
     )
+    db.commit()
     await interaction.response.send_message(f"Saved !{name}.", ephemeral=True)
+
 
 @custom.command(name="remove", description="Remove a custom command.")
 @app_commands.checks.has_permissions(manage_guild=True)
 async def custom_remove(interaction: discord.Interaction, name: str):
-    result = await custom_db.delete_one({"guild_id": interaction.guild.id, "name": name.lower()})
-    await interaction.response.send_message("Removed." if result.deleted_count else "Not found.", ephemeral=True)
+    cursor = db.execute(
+        "DELETE FROM custom_commands WHERE guild_id = ? AND name = ?",
+        (interaction.guild.id, name.lower()),
+    )
+    db.commit()
+    await interaction.response.send_message("Removed." if cursor.rowcount else "Not found.", ephemeral=True)
+
 
 @custom.command(name="list", description="List this server's custom commands.")
 async def custom_list(interaction: discord.Interaction):
-    rows = await custom_db.find({"guild_id": interaction.guild.id}).to_list(length=50)
+    rows = db.execute(
+        "SELECT name FROM custom_commands WHERE guild_id = ? ORDER BY name",
+        (interaction.guild.id,),
+    ).fetchall()
     names = [f"!{row['name']}" for row in rows]
     await interaction.response.send_message(", ".join(names) if names else "No custom commands.", ephemeral=True)
 
+
 bot.tree.add_command(custom)
+
 
 @bot.tree.command(name="automod", description="Enable or disable AutoMod and invite blocking.")
 @app_commands.checks.has_permissions(manage_guild=True)
 async def automod(interaction: discord.Interaction, enabled: bool, block_invites: bool = True):
-    await settings_db.update_one(
-        {"_id": interaction.guild.id},
-        {"$set": {"automod_enabled": enabled, "block_invites": block_invites}},
-        upsert=True,
+    db.execute(
+        "INSERT INTO guild_settings (guild_id, automod_enabled, block_invites) VALUES (?, ?, ?) "
+        "ON CONFLICT(guild_id) DO UPDATE SET automod_enabled = excluded.automod_enabled, block_invites = excluded.block_invites",
+        (interaction.guild.id, int(enabled), int(block_invites)),
     )
+    db.commit()
     await interaction.response.send_message(
         f"AutoMod {'enabled' if enabled else 'disabled'}; invite blocking {'on' if block_invites else 'off'}.",
         ephemeral=True,
     )
 
+
 @bot.tree.command(name="automodword", description="Add a blocked word or phrase.")
 @app_commands.checks.has_permissions(manage_guild=True)
 async def automod_word(interaction: discord.Interaction, word: str):
-    await settings_db.update_one(
-        {"_id": interaction.guild.id},
-        {"$addToSet": {"blocked_words": word.lower()}},
-        upsert=True,
-    )
+    cfg = get_settings(interaction.guild.id)
+    words = [item for item in cfg["blocked_words"].split("\n") if item]
+    if word.lower() not in words:
+        words.append(word.lower())
+    db.execute("UPDATE guild_settings SET blocked_words = ? WHERE guild_id = ?", ("\n".join(words), interaction.guild.id))
+    db.commit()
     await interaction.response.send_message(f"Added blocked phrase: {word}", ephemeral=True)
+
 
 @bot.tree.command(name="setmodlog", description="Choose the moderation log channel.")
 @app_commands.checks.has_permissions(manage_guild=True)
 async def set_mod_log(interaction: discord.Interaction, channel: discord.TextChannel):
-    await settings_db.update_one(
-        {"_id": interaction.guild.id},
-        {"$set": {"log_channel_id": channel.id}},
-        upsert=True,
+    db.execute(
+        "INSERT INTO guild_settings (guild_id, log_channel_id) VALUES (?, ?) "
+        "ON CONFLICT(guild_id) DO UPDATE SET log_channel_id = excluded.log_channel_id",
+        (interaction.guild.id, channel.id),
     )
+    db.commit()
     await interaction.response.send_message(f"Logs will be sent to {channel.mention}.", ephemeral=True)
+
 
 @bot.event
 async def on_message(message: discord.Message):
     if message.author.bot or not message.guild:
         return
-    cfg = await settings_for(message.guild.id)
-    if cfg.get("automod_enabled", True):
+    cfg = get_settings(message.guild.id)
+    if cfg["automod_enabled"]:
         content = message.content.lower()
         reason = None
-        if cfg.get("block_invites", True) and re.search(r"(discord\.gg/|discord(app)?\.com/invite/)", content):
+        if cfg["block_invites"] and re.search(r"(discord\.gg/|discord(app)?\.com/invite/)", content):
             reason = "Discord invite links are not allowed."
-        if not reason and any(w and w in content for w in cfg.get("blocked_words", [])):
+        blocked_words = [word for word in cfg["blocked_words"].split("\n") if word]
+        if not reason and any(word in content for word in blocked_words):
             reason = "Your message contains a blocked word or phrase."
         if reason:
             try:
@@ -221,9 +279,13 @@ async def on_message(message: discord.Message):
 
     if message.content.startswith("!"):
         command_name = message.content[1:].split(maxsplit=1)[0].lower()
-        row = await custom_db.find_one({"guild_id": message.guild.id, "name": command_name})
+        row = db.execute(
+            "SELECT response FROM custom_commands WHERE guild_id = ? AND name = ?",
+            (message.guild.id, command_name),
+        ).fetchone()
         if row:
             await message.channel.send(row["response"][:2000])
+
 
 @bot.tree.error
 async def on_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
@@ -237,11 +299,8 @@ async def on_command_error(interaction: discord.Interaction, error: app_commands
     else:
         await interaction.response.send_message(message, ephemeral=True)
 
-async def main():
-    try:
-        await bot.start(TOKEN)
-    finally:
-        await mongo.close()
 
-if __name__ == "__main__":
-    asyncio.run(main())
+try:
+    bot.run(TOKEN)
+finally:
+    db.close()
