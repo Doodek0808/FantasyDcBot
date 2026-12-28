@@ -1,0 +1,7 @@
+name = "fantasydcbot"
+main = "worker.js"
+compatibility_date = "2026-12-28"
+
+[[kv_namespaces]]
+binding = "CONFIG"
+id = "27213371825441da8037f6b2ea2270ce"
