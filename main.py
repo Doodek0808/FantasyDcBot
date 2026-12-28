@@ -148,18 +148,20 @@ def is_ticket_manager(member: discord.Member):
 
 async def apply_ticket_role_permissions(channel: discord.TextChannel, closed: bool):
     guild = channel.guild
-    for access in ("manager", "support"):
-        for role_id in ticket_role_ids(guild.id, access):
-            role = guild.get_role(role_id)
-            if role is None:
-                continue
-            await channel.set_permissions(
-                role,
-                view_channel=True,
-                send_messages=(access == "manager" or not closed),
-                read_message_history=True,
-                manage_messages=(access == "manager"),
-            )
+    manager_ids = set(ticket_role_ids(guild.id, "manager"))
+    support_ids = set(ticket_role_ids(guild.id, "support"))
+    for role_id in manager_ids | support_ids:
+        role = guild.get_role(role_id)
+        if role is None:
+            continue
+        is_manager = role_id in manager_ids
+        await channel.set_permissions(
+            role,
+            view_channel=True,
+            send_messages=(is_manager or not closed),
+            read_message_history=True,
+            manage_messages=is_manager,
+        )
 
 
 async def close_ticket_channel(channel: discord.TextChannel, actor: discord.abc.User):
@@ -345,11 +347,20 @@ async def ticket_role_remove(interaction: discord.Interaction, role: discord.Rol
     db.execute("DELETE FROM ticket_roles WHERE guild_id=? AND role_id=? AND access=?",
         (interaction.guild.id, role.id, access.value))
     db.commit()
-    rows = db.execute("SELECT channel_id FROM tickets WHERE guild_id=?", (interaction.guild.id,)).fetchall()
+    rows = db.execute("SELECT channel_id,status FROM tickets WHERE guild_id=?", (interaction.guild.id,)).fetchall()
+    still_manager = role.id in ticket_role_ids(interaction.guild.id, "manager")
+    still_support = role.id in ticket_role_ids(interaction.guild.id, "support")
     for row in rows:
         channel = interaction.guild.get_channel(row["channel_id"])
         if isinstance(channel, discord.TextChannel):
-            await channel.set_permissions(role, overwrite=None)
+            if still_manager or still_support:
+                await channel.set_permissions(
+                    role, view_channel=True,
+                    send_messages=(still_manager or row["status"] == "open"),
+                    read_message_history=True, manage_messages=still_manager
+                )
+            else:
+                await channel.set_permissions(role, overwrite=None)
     await interaction.response.send_message(f"Removed {role.mention} from ticket access. Members may still have access through other Discord roles.", ephemeral=True)
 
 
