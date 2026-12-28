@@ -1,7 +1,15 @@
 import os
 import re
 import sqlite3
+import sys
+import logging
+import faulthandler
 from datetime import datetime, timezone, timedelta
+
+# Force startup diagnostics into the hosting console, even when the host buffers output.
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s', stream=sys.stdout, force=True)
+faulthandler.enable(file=sys.stderr, all_threads=True)
+print('Fantasy Bot process starting...', flush=True)
 
 from dotenv import load_dotenv
 
@@ -629,7 +637,7 @@ bot.tree.add_command(ticket)
 
 @bot.event
 async def on_ready():
-    print(f"Fantasy Bot online as {bot.user} ({bot.user.id})")
+    print(f"Fantasy Bot online as {bot.user} ({bot.user.id})", flush=True)
 
 
 @bot.tree.command(name="ping", description="Check bot latency.")
@@ -966,6 +974,11 @@ async def on_command_error(interaction: discord.Interaction, error: app_commands
 
 
 try:
-    bot.run(TOKEN)
+    print('Starting Discord gateway connection...', flush=True)
+    bot.run(TOKEN, log_handler=None)
+except BaseException:
+    logging.exception('FATAL: Fantasy Bot stopped because of an uncaught startup/runtime exception')
+    raise
 finally:
+    print('Fantasy Bot process is shutting down; closing database.', flush=True)
     db.close()
