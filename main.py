@@ -451,7 +451,7 @@ async def ticket_reopen_command(interaction: discord.Interaction):
 
 
 # Channel typing locks: everyone can still view, only explicitly added members can type.
-db.execute("""
+db.executescript("""
 CREATE TABLE IF NOT EXISTS channel_lock_members (
     channel_id INTEGER NOT NULL,
     member_id INTEGER NOT NULL,
