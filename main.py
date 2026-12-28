@@ -140,12 +140,6 @@ CREATE TABLE IF NOT EXISTS tickets (
     ticket_type TEXT NOT NULL DEFAULT 'support'
 );
 
-# Upgrade existing databases without losing ticket records.
-ticket_columns = {row["name"] for row in db.execute("PRAGMA table_info(tickets)").fetchall()}
-if "ticket_type" not in ticket_columns:
-    db.execute("ALTER TABLE tickets ADD COLUMN ticket_type TEXT NOT NULL DEFAULT 'support'")
-    db.commit()
-
 CREATE TABLE IF NOT EXISTS ticket_roles (
     guild_id INTEGER NOT NULL,
     role_id INTEGER NOT NULL,
@@ -154,6 +148,12 @@ CREATE TABLE IF NOT EXISTS ticket_roles (
 );
 """)
 db.commit()
+
+# Upgrade existing databases without losing ticket records.
+ticket_columns = {row["name"] for row in db.execute("PRAGMA table_info(tickets)").fetchall()}
+if "ticket_type" not in ticket_columns:
+    db.execute("ALTER TABLE tickets ADD COLUMN ticket_type TEXT NOT NULL DEFAULT 'support'")
+    db.commit()
 
 # Migrate the old single support role into the new stackable role system.
 for old_setting in db.execute("SELECT guild_id,support_role_id FROM ticket_settings WHERE support_role_id IS NOT NULL").fetchall():
