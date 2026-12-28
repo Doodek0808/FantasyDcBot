@@ -136,8 +136,16 @@ CREATE TABLE IF NOT EXISTS tickets (
     guild_id INTEGER NOT NULL,
     opener_id INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'open',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    ticket_type TEXT NOT NULL DEFAULT 'support'
 );
+
+# Upgrade existing databases without losing ticket records.
+ticket_columns = {row["name"] for row in db.execute("PRAGMA table_info(tickets)").fetchall()}
+if "ticket_type" not in ticket_columns:
+    db.execute("ALTER TABLE tickets ADD COLUMN ticket_type TEXT NOT NULL DEFAULT 'support'")
+    db.commit()
+
 CREATE TABLE IF NOT EXISTS ticket_roles (
     guild_id INTEGER NOT NULL,
     role_id INTEGER NOT NULL,
@@ -174,8 +182,9 @@ def is_ticket_manager(member: discord.Member):
 async def apply_ticket_role_permissions(channel: discord.TextChannel, closed: bool):
     guild = channel.guild
     manager_ids = set(ticket_role_ids(guild.id, "manager"))
-    support_ids = set(ticket_role_ids(guild.id, "support"))
-    for role_id in manager_ids | support_ids:
+    # Only ticket managers have automatic access to every ticket.
+    # Support roles are no longer granted blanket visibility.
+    for role_id in manager_ids:
         role = guild.get_role(role_id)
         if role is None:
             continue
@@ -244,8 +253,7 @@ class TicketPanelView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Create a ticket", style=discord.ButtonStyle.primary, emoji="🎫", custom_id="fantasy_ticket_create_v1")
-    async def create_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def create_ticket(self, interaction: discord.Interaction, ticket_type: str):
         guild = interaction.guild
         if not guild:
             return await interaction.response.send_message("Tickets can only be opened inside a server.", ephemeral=True)
@@ -268,45 +276,61 @@ class TicketPanelView(discord.ui.View):
         if not bot_member or not bot_member.guild_permissions.manage_channels:
             return await interaction.response.send_message("The bot needs Manage Channels permission to create tickets.", ephemeral=True)
         safe_name = re.sub(r"[^a-z0-9-]", "", interaction.user.name.lower().replace(" ", "-"))[:18] or "member"
+        label = "purchase" if ticket_type == "purchase" else "support"
         overwrites = {
             guild.default_role: discord.PermissionOverwrite(view_channel=False),
             interaction.user: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True, attach_files=True, embed_links=True),
             bot_member: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True, manage_channels=True, manage_messages=True),
         }
-        for role_id in ticket_role_ids(guild.id, "manager") + ticket_role_ids(guild.id, "support"):
+        # Managers retain staff access. Ordinary support roles do not automatically see every ticket.
+        for role_id in ticket_role_ids(guild.id, "manager"):
             role = guild.get_role(role_id)
             if role:
-                is_manager = role_id in ticket_role_ids(guild.id, "manager")
                 overwrites[role] = discord.PermissionOverwrite(
-                    view_channel=True, send_messages=True, read_message_history=True, manage_messages=is_manager
+                    view_channel=True, send_messages=True, read_message_history=True, manage_messages=True
                 )
         await interaction.response.defer(ephemeral=True, thinking=True)
+        ticket_channel = None
         try:
             ticket_channel = await guild.create_text_channel(
-                name=f"ticket-{safe_name}", category=category, overwrites=overwrites,
-                topic=f"Support ticket opened by {interaction.user} ({interaction.user.id})",
-                reason=f"Support ticket opened by {interaction.user}",
+                name=f"{label}-{safe_name}", category=category, overwrites=overwrites,
+                topic=f"{label.title()} ticket opened by {interaction.user} ({interaction.user.id})",
+                reason=f"{label.title()} ticket opened by {interaction.user}",
             )
             db.execute(
-                "INSERT INTO tickets (channel_id,guild_id,opener_id,status,created_at) VALUES (?,?,?,'open',?)",
-                (ticket_channel.id, guild.id, interaction.user.id, datetime.now(timezone.utc).isoformat()),
+                "INSERT INTO tickets (channel_id,guild_id,opener_id,status,created_at,ticket_type) VALUES (?,?,?,'open',?,?)",
+                (ticket_channel.id, guild.id, interaction.user.id, datetime.now(timezone.utc).isoformat(), ticket_type),
             )
             db.commit()
-            role_mentions = [guild.get_role(rid).mention for rid in ticket_role_ids(guild.id, "support") if guild.get_role(rid)]
+            title = "Client purchase ticket" if ticket_type == "purchase" else "Support ticket"
+            description = ("Tell us what you would like to purchase and include any relevant details."
+                           if ticket_type == "purchase" else
+                           "Describe the issue you need help with and our team will assist.")
             embed = discord.Embed(
-                title="🎫 Support ticket",
-                description=f"Welcome {interaction.user.mention}. Your private ticket is open.\n\nDescribe your issue here and a member of the team will reply. Press **Close ticket** when it is resolved.",
+                title=f"🎫 {title}",
+                description=f"Welcome {interaction.user.mention}. This channel is private to you, ticket managers and the bot.\n\n{description}\n\nPress **Close ticket** when it is resolved.",
                 color=discord.Color.blurple(), timestamp=datetime.now(timezone.utc),
             )
             embed.set_footer(text=f"Ticket ID: {ticket_channel.id}")
-            content = " ".join([interaction.user.mention] + role_mentions)
-            await ticket_channel.send(content=content, embed=embed, view=TicketCloseView(),
-                allowed_mentions=discord.AllowedMentions(users=True, roles=True))
-            await interaction.followup.send(f"Your ticket has been created: {ticket_channel.mention}", ephemeral=True)
+            await ticket_channel.send(content=interaction.user.mention, embed=embed, view=TicketCloseView(),
+                allowed_mentions=discord.AllowedMentions(users=True, roles=False))
+            await interaction.followup.send(f"Your {label} ticket has been created: {ticket_channel.mention}", ephemeral=True)
         except Exception as exc:
             print(f"Ticket creation failed: {exc!r}")
+            if ticket_channel:
+                try:
+                    await ticket_channel.delete(reason="Ticket setup failed")
+                except discord.HTTPException:
+                    pass
             await interaction.followup.send("I could not create your ticket. Check the bot's Manage Channels permission.", ephemeral=True)
 
+    @discord.ui.button(label="Client purchase", style=discord.ButtonStyle.success, emoji="🛒", custom_id="fantasy_ticket_purchase_v1")
+    async def purchase_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.create_ticket(interaction, "purchase")
+
+    @discord.ui.button(label="Support", style=discord.ButtonStyle.primary, emoji="🛠️", custom_id="fantasy_ticket_support_v1")
+    async def support_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.create_ticket(interaction, "support")
 
 ticket = app_commands.Group(name="ticket", description="Open, close and configure support tickets.")
 ticket_roles = app_commands.Group(name="role", description="Configure stackable ticket access roles.")
@@ -328,7 +352,7 @@ async def ticket_setup(interaction: discord.Interaction, channel: discord.TextCh
     db.commit()
     embed = discord.Embed(
         title="🎫 Need help? Open a ticket",
-        description="Press the button below to create a private support channel.\n\n• Only you and configured ticket roles can see it\n• Explain your issue in the channel\n• Ticket managers can manage and reopen tickets\n• Support roles can reply while the ticket is open",
+        description="Choose the type of ticket you need.\n\n🛒 **Client purchase** for purchase enquiries\n🛠️ **Support** for help and technical issues\n\nEach ticket is private to its creator, ticket managers and the bot. Other members and support roles cannot see it.",
         color=discord.Color.blurple(),
     )
     embed.set_footer(text=f"{interaction.guild.name} • Support centre")
@@ -402,8 +426,9 @@ async def ticket_settings_command(interaction: discord.Interaction):
     embed = discord.Embed(title="Ticket settings", color=discord.Color.blurple())
     embed.add_field(name="Panel channel", value=panel.mention if panel else "Not configured", inline=False)
     embed.add_field(name="Ticket managers", value=fmt(managers), inline=False)
-    embed.add_field(name="Support staff", value=fmt(support), inline=False)
-    embed.add_field(name="Closed tickets", value="Managers can reply. Support roles and ticket creators are read-only.", inline=False)
+    embed.add_field(name="Support staff", value=fmt(support) + " (not automatically added to private tickets)", inline=False)
+    embed.add_field(name="Ticket privacy", value="Only the ticket creator, configured ticket managers and the bot can view tickets. Support roles are not given automatic access.", inline=False)
+    embed.add_field(name="Closed tickets", value="Managers can reply. The ticket creator becomes read-only.", inline=False)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
