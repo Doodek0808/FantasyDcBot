@@ -93,6 +93,8 @@ class FantasyBot(commands.Bot):
             await self.tree.sync(guild=guild)
         else:
             await self.tree.sync()
+        self.add_view(TicketPanelView())
+        self.add_view(TicketCloseView())
 
 
 bot = FantasyBot(command_prefix="!", intents=intents)
@@ -309,7 +311,7 @@ ticket = app_commands.Group(name="ticket", description="Configure and manage sup
 async def ticket_setup(
     interaction: discord.Interaction,
     channel: discord.TextChannel,
-    support_role: discord.Role = None,
+    support_role: discord.Role | None = None,
 ):
     if not interaction.guild:
         return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
@@ -378,8 +380,6 @@ bot.tree.add_command(ticket)
 
 @bot.event
 async def on_ready():
-    bot.add_view(TicketPanelView())
-    bot.add_view(TicketCloseView())
     print(f"Fantasy Bot online as {bot.user} ({bot.user.id})")
 
 
