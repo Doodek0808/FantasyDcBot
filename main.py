@@ -5,6 +5,7 @@ import sys
 import logging
 import faulthandler
 from datetime import datetime, timezone, timedelta
+from discord.ext import tasks
 
 # Force startup diagnostics into the hosting console, even when the host buffers output.
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s', stream=sys.stdout, force=True)
@@ -113,6 +114,8 @@ class FantasyBot(commands.Bot):
             await self.tree.sync()
         self.add_view(TicketPanelView())
         self.add_view(TicketCloseView())
+        if not temp_ban_expiry.is_running():
+            temp_ban_expiry.start()
 
 
 # Avoid downloading and caching every server member during startup. This can overwhelm
@@ -719,6 +722,238 @@ async def server(interaction: discord.Interaction):
     if guild.icon:
         embed.set_thumbnail(url=guild.icon.url)
     await interaction.response.send_message(embed=embed)
+
+
+
+# Temporary bans are stored in SQLite so they survive bot restarts.
+db.execute("""
+CREATE TABLE IF NOT EXISTS temporary_bans (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    expires_at TEXT NOT NULL,
+    moderator_id INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+)
+""")
+db.commit()
+
+
+@tasks.loop(seconds=30)
+async def temp_ban_expiry():
+    now = datetime.now(timezone.utc).isoformat()
+    rows = db.execute(
+        "SELECT guild_id,user_id FROM temporary_bans WHERE expires_at <= ?",
+        (now,),
+    ).fetchall()
+    for row in rows:
+        guild = bot.get_guild(row["guild_id"])
+        if guild is None:
+            continue
+        try:
+            await guild.unban(discord.Object(id=row["user_id"]), reason="Temporary ban expired")
+        except discord.NotFound:
+            pass
+        except discord.Forbidden:
+            print(f"Could not automatically unban {row['user_id']} in {guild.id}: missing Ban Members permission.")
+            continue
+        except discord.HTTPException as exc:
+            print(f"Temporary unban failed for {row['user_id']} in {guild.id}: {exc!r}")
+            continue
+        db.execute("DELETE FROM temporary_bans WHERE guild_id=? AND user_id=?", (row["guild_id"], row["user_id"]))
+        db.commit()
+
+
+@temp_ban_expiry.before_loop
+async def before_temp_ban_expiry():
+    await bot.wait_until_ready()
+
+
+def can_moderate_target(interaction: discord.Interaction, member: discord.Member):
+    guild = interaction.guild
+    if not guild or not isinstance(interaction.user, discord.Member):
+        return False, "This action can only be used inside a server."
+    if member.id == interaction.user.id:
+        return False, "You cannot moderate yourself."
+    if member.id == guild.owner_id:
+        return False, "You cannot moderate the server owner."
+    if interaction.user.id != guild.owner_id and member.top_role >= interaction.user.top_role:
+        return False, "That member has an equal or higher role than you."
+    bot_member = guild.me
+    if bot_member is None or member.top_role >= bot_member.top_role:
+        return False, "My highest role must be above the target member's highest role."
+    return True, ""
+
+
+class ProfileActionModal(discord.ui.Modal):
+    def __init__(self, action: str, target_id: int):
+        self.action = action
+        self.target_id = target_id
+        titles = {"timeout": "Timeout member", "tempban": "Temporarily ban member", "ban": "Ban member", "kick": "Kick member"}
+        super().__init__(title=titles[action])
+        if action in {"timeout", "tempban"}:
+            self.duration = discord.ui.TextInput(label="Duration in minutes", placeholder="Example: 60", required=True, max_length=7)
+            self.add_item(self.duration)
+        self.reason = discord.ui.TextInput(label="Reason", placeholder="Enter a moderation reason", required=False, max_length=500, style=discord.TextStyle.paragraph)
+        self.add_item(self.reason)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        if not guild:
+            return await interaction.response.send_message("Use this inside a server.", ephemeral=True)
+        if not interaction.user.guild_permissions.administrator:
+            return await interaction.response.send_message("Only server administrators can use this panel.", ephemeral=True)
+        target = guild.get_member(self.target_id)
+        if target is None:
+            try:
+                target = await guild.fetch_member(self.target_id)
+            except discord.NotFound:
+                return await interaction.response.send_message("That member is no longer in the server.", ephemeral=True)
+        allowed, error = can_moderate_target(interaction, target)
+        if not allowed:
+            return await interaction.response.send_message(error, ephemeral=True)
+
+        reason = str(self.reason.value).strip() or f"Action by {interaction.user}"
+        bot_member = guild.me
+        try:
+            if self.action == "timeout":
+                if not interaction.user.guild_permissions.moderate_members:
+                    return await interaction.response.send_message("You also need Moderate Members permission.", ephemeral=True)
+                if not bot_member.guild_permissions.moderate_members:
+                    return await interaction.response.send_message("I need Moderate Members permission.", ephemeral=True)
+                try:
+                    minutes = int(self.duration.value)
+                    if not 1 <= minutes <= 40320:
+                        raise ValueError
+                except ValueError:
+                    return await interaction.response.send_message("Duration must be between 1 and 40320 minutes.", ephemeral=True)
+                await target.timeout(timedelta(minutes=minutes), reason=reason)
+                result = f"Timed out {target.mention} for {minutes} minutes."
+
+            elif self.action == "tempban":
+                if not interaction.user.guild_permissions.ban_members:
+                    return await interaction.response.send_message("You also need Ban Members permission.", ephemeral=True)
+                if not bot_member.guild_permissions.ban_members:
+                    return await interaction.response.send_message("I need Ban Members permission.", ephemeral=True)
+                try:
+                    minutes = int(self.duration.value)
+                    if not 1 <= minutes <= 525600:
+                        raise ValueError
+                except ValueError:
+                    return await interaction.response.send_message("Duration must be between 1 and 525600 minutes.", ephemeral=True)
+                expires = datetime.now(timezone.utc) + timedelta(minutes=minutes)
+                await target.ban(reason=reason)
+                db.execute(
+                    "INSERT INTO temporary_bans (guild_id,user_id,expires_at,moderator_id,reason) VALUES (?,?,?,?,?) "
+                    "ON CONFLICT(guild_id,user_id) DO UPDATE SET expires_at=excluded.expires_at,moderator_id=excluded.moderator_id,reason=excluded.reason",
+                    (guild.id, target.id, expires.isoformat(), interaction.user.id, reason),
+                )
+                db.commit()
+                result = f"Temporarily banned {target} for {minutes} minutes. They will be unbanned automatically."
+
+            elif self.action == "ban":
+                if not interaction.user.guild_permissions.ban_members:
+                    return await interaction.response.send_message("You also need Ban Members permission.", ephemeral=True)
+                if not bot_member.guild_permissions.ban_members:
+                    return await interaction.response.send_message("I need Ban Members permission.", ephemeral=True)
+                await target.ban(reason=reason)
+                result = f"Banned {target}."
+
+            else:
+                if not interaction.user.guild_permissions.kick_members:
+                    return await interaction.response.send_message("You also need Kick Members permission.", ephemeral=True)
+                if not bot_member.guild_permissions.kick_members:
+                    return await interaction.response.send_message("I need Kick Members permission.", ephemeral=True)
+                await target.kick(reason=reason)
+                result = f"Kicked {target}."
+
+            await interaction.response.send_message(result, ephemeral=True)
+            await log_action(guild, f"{result} Moderator: {interaction.user}. Reason: {reason}")
+        except discord.Forbidden:
+            await interaction.response.send_message("Discord denied that action. Check my permissions and role position.", ephemeral=True)
+        except discord.HTTPException as exc:
+            print(f"Profile moderation action failed: {exc!r}")
+            await interaction.response.send_message("Discord could not complete that moderation action.", ephemeral=True)
+
+
+class MemberProfileView(discord.ui.View):
+    def __init__(self, target_id: int):
+        super().__init__(timeout=300)
+        self.target_id = target_id
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        if not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message("Only server administrators can use this panel.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Mute voice", style=discord.ButtonStyle.secondary, emoji="🔇")
+    async def voice_mute(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = interaction.guild
+        member = guild.get_member(self.target_id) if guild else None
+        if member is None:
+            return await interaction.response.send_message("That member is no longer in the server.", ephemeral=True)
+        allowed, error = can_moderate_target(interaction, member)
+        if not allowed:
+            return await interaction.response.send_message(error, ephemeral=True)
+        if not interaction.user.guild_permissions.mute_members:
+            return await interaction.response.send_message("You need Mute Members permission.", ephemeral=True)
+        if not guild.me.guild_permissions.mute_members:
+            return await interaction.response.send_message("I need Mute Members permission.", ephemeral=True)
+        if not member.voice or not member.voice.channel:
+            return await interaction.response.send_message("That member is not currently in a voice channel.", ephemeral=True)
+        try:
+            new_state = not member.voice.mute
+            await member.edit(mute=new_state, reason=f"Voice mute toggled by {interaction.user}")
+            await interaction.response.send_message(f"{member.mention} has been {'muted' if new_state else 'unmuted'} in voice.", ephemeral=True)
+            await log_action(guild, f"{member} voice mute toggled by {interaction.user}.")
+        except discord.Forbidden:
+            await interaction.response.send_message("I cannot change that member's voice mute.", ephemeral=True)
+
+    @discord.ui.button(label="Timeout", style=discord.ButtonStyle.primary, emoji="⏱️")
+    async def timeout_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(ProfileActionModal("timeout", self.target_id))
+
+    @discord.ui.button(label="Temp ban", style=discord.ButtonStyle.danger, emoji="🕒")
+    async def tempban_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(ProfileActionModal("tempban", self.target_id))
+
+    @discord.ui.button(label="Ban", style=discord.ButtonStyle.danger, emoji="🔨")
+    async def ban_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(ProfileActionModal("ban", self.target_id))
+
+    @discord.ui.button(label="Kick", style=discord.ButtonStyle.secondary, emoji="👢")
+    async def kick_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(ProfileActionModal("kick", self.target_id))
+
+
+@bot.tree.command(name="view", description="View a member's profile and moderation controls.")
+@app_commands.checks.has_permissions(administrator=True)
+async def view_member(interaction: discord.Interaction, member: discord.Member):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command inside a server.", ephemeral=True)
+    warnings_count = db.execute(
+        "SELECT COUNT(*) AS total FROM warnings WHERE guild_id=? AND user_id=?",
+        (interaction.guild.id, member.id),
+    ).fetchone()["total"]
+    roles = [role.mention for role in reversed(member.roles) if role != interaction.guild.default_role]
+    roles_text = ", ".join(roles[:12]) if roles else "No roles"
+    if len(roles) > 12:
+        roles_text += f" and {len(roles) - 12} more"
+    account_age = discord.utils.format_dt(member.created_at, style="R")
+    joined = discord.utils.format_dt(member.joined_at, style="F") if member.joined_at else "Unknown"
+    embed = discord.Embed(
+        title=f"Member profile: {member}",
+        description=f"**User ID:** {member.id}\n**Account created:** {discord.utils.format_dt(member.created_at, style='F')} ({account_age})\n**Joined server:** {joined}\n**Top role:** {member.top_role.mention}\n**Warnings:** {warnings_count}",
+        color=discord.Color.blurple(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.add_field(name=f"Roles ({len(roles)})", value=roles_text[:1024], inline=False)
+    if member.premium_since:
+        embed.add_field(name="Server boost", value=discord.utils.format_dt(member.premium_since, style="R"))
+    embed.set_thumbnail(url=member.display_avatar.url)
+    embed.set_footer(text=f"{interaction.guild.name} • Admin moderation panel")
+    await interaction.response.send_message(embed=embed, view=MemberProfileView(member.id), ephemeral=True)
 
 
 @bot.tree.command(name="clear", description="Delete up to 100 recent messages.")
