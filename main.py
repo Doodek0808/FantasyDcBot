@@ -97,9 +97,289 @@ class FantasyBot(commands.Bot):
 
 bot = FantasyBot(command_prefix="!", intents=intents)
 
+# Persistent ticket system
+db.executescript("""
+CREATE TABLE IF NOT EXISTS ticket_settings (
+    guild_id INTEGER PRIMARY KEY,
+    panel_channel_id INTEGER NOT NULL,
+    support_role_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS tickets (
+    channel_id INTEGER PRIMARY KEY,
+    guild_id INTEGER NOT NULL,
+    opener_id INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    created_at TEXT NOT NULL
+);
+""")
+db.commit()
+
+
+class TicketCloseView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Close ticket",
+        style=discord.ButtonStyle.danger,
+        emoji="🔒",
+        custom_id="fantasy_ticket_close_v1",
+    )
+    async def close_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.guild or not isinstance(interaction.channel, discord.TextChannel):
+            return await interaction.response.send_message("This is not a ticket channel.", ephemeral=True)
+
+        row = db.execute(
+            "SELECT opener_id,status FROM tickets WHERE channel_id=? AND guild_id=?",
+            (interaction.channel.id, interaction.guild.id),
+        ).fetchone()
+        if not row or row["status"] != "open":
+            return await interaction.response.send_message("This ticket is already closed or is not registered.", ephemeral=True)
+
+        is_opener = interaction.user.id == row["opener_id"]
+        is_staff = interaction.user.guild_permissions.manage_channels or interaction.user.guild_permissions.manage_guild
+        if not (is_opener or is_staff):
+            return await interaction.response.send_message("Only the ticket creator or server moderators can close this ticket.", ephemeral=True)
+
+        await interaction.response.defer(ephemeral=True)
+        opener = interaction.guild.get_member(row["opener_id"])
+        if opener:
+            await interaction.channel.set_permissions(
+                opener,
+                view_channel=True,
+                send_messages=False,
+                read_message_history=True,
+                reason=f"Ticket closed by {interaction.user}",
+            )
+        db.execute(
+            "UPDATE tickets SET status='closed' WHERE channel_id=?",
+            (interaction.channel.id,),
+        )
+        db.commit()
+
+        button.disabled = True
+        await interaction.message.edit(view=self)
+        try:
+            await interaction.channel.edit(
+                name=("closed-" + interaction.channel.name)[:100],
+                reason=f"Ticket closed by {interaction.user}",
+            )
+        except discord.HTTPException:
+            pass
+
+        await interaction.channel.send(
+            embed=discord.Embed(
+                title="Ticket closed",
+                description=f"Closed by {interaction.user.mention}. Staff can still view this channel.",
+                color=discord.Color.orange(),
+                timestamp=datetime.now(timezone.utc),
+            )
+        )
+        await interaction.followup.send("Ticket closed.", ephemeral=True)
+
+
+class TicketPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Create a ticket",
+        style=discord.ButtonStyle.primary,
+        emoji="🎫",
+        custom_id="fantasy_ticket_create_v1",
+    )
+    async def create_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = interaction.guild
+        if not guild:
+            return await interaction.response.send_message("Tickets can only be opened inside a server.", ephemeral=True)
+
+        existing = db.execute(
+            "SELECT channel_id FROM tickets WHERE guild_id=? AND opener_id=? AND status='open'",
+            (guild.id, interaction.user.id),
+        ).fetchone()
+        if existing:
+            channel = guild.get_channel(existing["channel_id"])
+            if channel:
+                return await interaction.response.send_message(
+                    f"You already have an open ticket: {channel.mention}",
+                    ephemeral=True,
+                )
+            db.execute("UPDATE tickets SET status='closed' WHERE channel_id=?", (existing["channel_id"],))
+            db.commit()
+
+        settings = db.execute(
+            "SELECT panel_channel_id,support_role_id FROM ticket_settings WHERE guild_id=?",
+            (guild.id,),
+        ).fetchone()
+        if not settings:
+            return await interaction.response.send_message("Tickets have not been configured yet. Ask an administrator to run /ticket setup.", ephemeral=True)
+
+        panel_channel = guild.get_channel(settings["panel_channel_id"])
+        category = panel_channel.category if isinstance(panel_channel, discord.TextChannel) else None
+        support_role = guild.get_role(settings["support_role_id"]) if settings["support_role_id"] else None
+
+        bot_member = guild.me
+        if not bot_member or not bot_member.guild_permissions.manage_channels:
+            return await interaction.response.send_message("The bot needs Manage Channels permission to create tickets.", ephemeral=True)
+
+        safe_name = re.sub(r"[^a-z0-9-]", "", interaction.user.name.lower().replace(" ", "-"))[:18] or "member"
+        channel_name = f"ticket-{safe_name}"
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            interaction.user: discord.PermissionOverwrite(
+                view_channel=True,
+                send_messages=True,
+                read_message_history=True,
+                attach_files=True,
+                embed_links=True,
+            ),
+            bot_member: discord.PermissionOverwrite(
+                view_channel=True,
+                send_messages=True,
+                read_message_history=True,
+                manage_channels=True,
+                manage_messages=True,
+            ),
+        }
+        if support_role:
+            overwrites[support_role] = discord.PermissionOverwrite(
+                view_channel=True,
+                send_messages=True,
+                read_message_history=True,
+                manage_messages=True,
+            )
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            ticket_channel = await guild.create_text_channel(
+                name=channel_name,
+                category=category,
+                overwrites=overwrites,
+                topic=f"Support ticket opened by {interaction.user} ({interaction.user.id})",
+                reason=f"Support ticket opened by {interaction.user}",
+            )
+            db.execute(
+                "INSERT INTO tickets (channel_id,guild_id,opener_id,status,created_at) VALUES (?,?,?,'open',?)",
+                (ticket_channel.id, guild.id, interaction.user.id, datetime.now(timezone.utc).isoformat()),
+            )
+            db.commit()
+
+            embed = discord.Embed(
+                title="🎫 Support ticket",
+                description=(
+                    f"Welcome {interaction.user.mention}. Your private ticket is open.\n\n"
+                    "Please describe your issue and include any useful details. A member of the team will reply here.\n\n"
+                    "When your issue is resolved, press **Close ticket** below."
+                ),
+                color=discord.Color.blurple(),
+                timestamp=datetime.now(timezone.utc),
+            )
+            embed.set_footer(text=f"Ticket ID: {ticket_channel.id}")
+            if support_role:
+                await ticket_channel.send(
+                    content=f"{interaction.user.mention} • {support_role.mention}",
+                    embed=embed,
+                    view=TicketCloseView(),
+                    allowed_mentions=discord.AllowedMentions(users=True, roles=True),
+                )
+            else:
+                await ticket_channel.send(
+                    content=interaction.user.mention,
+                    embed=embed,
+                    view=TicketCloseView(),
+                    allowed_mentions=discord.AllowedMentions(users=True, roles=False),
+                )
+            await interaction.followup.send(
+                f"Your ticket has been created: {ticket_channel.mention}",
+                ephemeral=True,
+            )
+        except Exception as exc:
+            print(f"Ticket creation failed: {exc!r}")
+            await interaction.followup.send(
+                "I could not create your ticket. Check that I have Manage Channels and View Channel permissions.",
+                ephemeral=True,
+            )
+
+
+ticket = app_commands.Group(name="ticket", description="Configure and manage support tickets.")
+
+
+@ticket.command(name="setup", description="Post the ticket creation panel in a channel.")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def ticket_setup(
+    interaction: discord.Interaction,
+    channel: discord.TextChannel,
+    support_role: discord.Role = None,
+):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command in a server.", ephemeral=True)
+    if not interaction.guild.me.guild_permissions.manage_channels:
+        return await interaction.response.send_message("I need Manage Channels permission to create private ticket channels.", ephemeral=True)
+
+    db.execute(
+        "INSERT INTO ticket_settings (guild_id,panel_channel_id,support_role_id) VALUES (?,?,?) "
+        "ON CONFLICT(guild_id) DO UPDATE SET panel_channel_id=excluded.panel_channel_id,support_role_id=excluded.support_role_id",
+        (interaction.guild.id, channel.id, support_role.id if support_role else None),
+    )
+    db.commit()
+
+    embed = discord.Embed(
+        title="🎫 Need help? Open a ticket",
+        description=(
+            "Press the button below to create a private support channel.\n\n"
+            "• Only you and the support team can see your ticket\n"
+            "• Explain your issue once the channel opens\n"
+            "• A staff member will respond as soon as possible\n"
+            "• Close the ticket when everything is sorted"
+        ),
+        color=discord.Color.blurple(),
+    )
+    embed.set_footer(text=f"{interaction.guild.name} • Support centre")
+    await channel.send(embed=embed, view=TicketPanelView())
+    await interaction.response.send_message(
+        f"Ticket panel posted in {channel.mention}."
+        + (f" Support role: {support_role.mention}" if support_role else " No support role was selected."),
+        ephemeral=True,
+    )
+
+
+@ticket.command(name="close", description="Close the ticket channel you are in.")
+async def ticket_close_command(interaction: discord.Interaction):
+    if not isinstance(interaction.channel, discord.TextChannel):
+        return await interaction.response.send_message("Use this inside a ticket channel.", ephemeral=True)
+    row = db.execute(
+        "SELECT opener_id,status FROM tickets WHERE channel_id=?",
+        (interaction.channel.id,),
+    ).fetchone()
+    if not row:
+        return await interaction.response.send_message("This channel is not a registered ticket.", ephemeral=True)
+    if interaction.user.id != row["opener_id"] and not (
+        interaction.user.guild_permissions.manage_channels or interaction.user.guild_permissions.manage_guild
+    ):
+        return await interaction.response.send_message("Only the ticket creator or moderators can close this ticket.", ephemeral=True)
+    view = TicketCloseView()
+    await interaction.response.send_message("Closing ticket...", ephemeral=True)
+    # Run the same close workflow through the persistent button's callback.
+    opener = interaction.guild.get_member(row["opener_id"])
+    if opener:
+        await interaction.channel.set_permissions(opener, view_channel=True, send_messages=False, read_message_history=True)
+    db.execute("UPDATE tickets SET status='closed' WHERE channel_id=?", (interaction.channel.id,))
+    db.commit()
+    try:
+        await interaction.channel.edit(name=("closed-" + interaction.channel.name)[:100])
+    except discord.HTTPException:
+        pass
+    await interaction.channel.send(f"🔒 Ticket closed by {interaction.user.mention}.")
+
+
+bot.tree.add_command(ticket)
+
+
 
 @bot.event
 async def on_ready():
+    bot.add_view(TicketPanelView())
+    bot.add_view(TicketCloseView())
     print(f"Fantasy Bot online as {bot.user} ({bot.user.id})")
 
 
