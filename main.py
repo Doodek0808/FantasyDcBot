@@ -372,15 +372,15 @@ async def ticket_role_add(interaction: discord.Interaction, role: discord.Role, 
     db.execute("INSERT OR IGNORE INTO ticket_roles (guild_id,role_id,access) VALUES (?,?,?)",
         (interaction.guild.id, role.id, access.value))
     db.commit()
-    # Apply the new role to all existing ticket channels too.
-    rows = db.execute("SELECT channel_id,status FROM tickets WHERE guild_id=?", (interaction.guild.id,)).fetchall()
-    for row in rows:
-        channel = interaction.guild.get_channel(row["channel_id"])
-        if isinstance(channel, discord.TextChannel):
-            is_manager = access.value == "manager"
-            await channel.set_permissions(role, view_channel=True,
-                send_messages=(is_manager or row["status"] == "open"),
-                read_message_history=True, manage_messages=is_manager)
+    # Only manager roles receive automatic access to every ticket.
+    # Support roles must be explicitly added to an individual ticket by its creator/manager.
+    if access.value == "manager":
+        rows = db.execute("SELECT channel_id,status FROM tickets WHERE guild_id=?", (interaction.guild.id,)).fetchall()
+        for row in rows:
+            channel = interaction.guild.get_channel(row["channel_id"])
+            if isinstance(channel, discord.TextChannel):
+                await channel.set_permissions(role, view_channel=True, send_messages=True,
+                    read_message_history=True, manage_messages=True)
     await interaction.response.send_message(f"Added {role.mention} as {'a ticket manager' if access.value == 'manager' else 'support staff'}.", ephemeral=True)
 
 
@@ -679,6 +679,22 @@ bot.tree.add_command(ticket)
 
 @bot.event
 async def on_ready():
+    # Remove legacy blanket support-role overwrites from existing tickets.
+    # Keep manager access, because managers are the configured ticket administrators.
+    for row in db.execute("SELECT channel_id,guild_id FROM tickets").fetchall():
+        guild = bot.get_guild(row["guild_id"])
+        channel = guild.get_channel(row["channel_id"]) if guild else None
+        if not isinstance(channel, discord.TextChannel):
+            continue
+        manager_ids = set(ticket_role_ids(guild.id, "manager"))
+        for role_id in ticket_role_ids(guild.id, "support"):
+            if role_id not in manager_ids:
+                role = guild.get_role(role_id)
+                if role and channel.overwrites_for(role).view_channel is True:
+                    try:
+                        await channel.set_permissions(role, overwrite=None, reason="Remove blanket support-role ticket access")
+                    except discord.HTTPException as exc:
+                        print(f"Could not remove legacy support access from ticket {channel.id}: {exc!r}")
     print(f"Fantasy Bot online as {bot.user} ({bot.user.id})", flush=True)
 
 
