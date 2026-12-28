@@ -458,6 +458,7 @@ async def channel_lock_add(interaction: discord.Interaction, member: discord.Mem
     channel = interaction.channel
     if not channel.permissions_for(interaction.guild.default_role).view_channel:
         return await interaction.response.send_message("This channel is not visible to @everyone. This lock system keeps the channel visible.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
     default_overwrite = channel.overwrites_for(interaction.guild.default_role)
     default_overwrite.view_channel = True
     default_overwrite.send_messages = False
@@ -471,7 +472,7 @@ async def channel_lock_add(interaction: discord.Interaction, member: discord.Mem
     db.execute("INSERT OR IGNORE INTO channel_lock_members (channel_id,member_id) VALUES (?,?)",
                (channel.id, member.id))
     db.commit()
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"{member.mention} can now type here. Everyone else can still view but cannot send messages.",
         ephemeral=True
     )
@@ -484,6 +485,7 @@ async def channel_lock_remove(interaction: discord.Interaction, member: discord.
     if not isinstance(interaction.channel, discord.TextChannel):
         return await interaction.response.send_message("Use this in a text channel.", ephemeral=True)
     channel = interaction.channel
+    await interaction.response.defer(ephemeral=True)
     overwrite = channel.overwrites_for(member)
     overwrite.send_messages = None
     if overwrite.is_empty():
@@ -492,7 +494,7 @@ async def channel_lock_remove(interaction: discord.Interaction, member: discord.
         await channel.set_permissions(member, overwrite=overwrite, reason=f"Typing access removed by {interaction.user}")
     db.execute("DELETE FROM channel_lock_members WHERE channel_id=? AND member_id=?", (channel.id, member.id))
     db.commit()
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"Removed the explicit typing permission for {member.mention}. They may still type if another role grants it.",
         ephemeral=True
     )
@@ -507,6 +509,7 @@ async def channel_lock_add_role(interaction: discord.Interaction, role: discord.
     channel = interaction.channel
     if not channel.permissions_for(interaction.guild.default_role).view_channel:
         return await interaction.response.send_message("This channel is not visible to @everyone.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
     default_overwrite = channel.overwrites_for(interaction.guild.default_role)
     default_overwrite.view_channel = True
     default_overwrite.send_messages = False
@@ -520,7 +523,7 @@ async def channel_lock_add_role(interaction: discord.Interaction, role: discord.
     db.execute("INSERT OR IGNORE INTO channel_lock_roles (channel_id,role_id) VALUES (?,?)",
                (channel.id, role.id))
     db.commit()
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"Members with {role.mention} can now type here. Everyone else is blocked unless separately allowed by Discord permissions.",
         ephemeral=True
     )
@@ -533,6 +536,7 @@ async def channel_lock_remove_role(interaction: discord.Interaction, role: disco
     if not isinstance(interaction.channel, discord.TextChannel):
         return await interaction.response.send_message("Use this in a text channel.", ephemeral=True)
     channel = interaction.channel
+    await interaction.response.defer(ephemeral=True)
     overwrite = channel.overwrites_for(role)
     overwrite.send_messages = False
     if overwrite.is_empty():
@@ -543,8 +547,29 @@ async def channel_lock_remove_role(interaction: discord.Interaction, role: disco
                                       reason=f"Typing access removed from role by {interaction.user}")
     db.execute("DELETE FROM channel_lock_roles WHERE channel_id=? AND role_id=?", (channel.id, role.id))
     db.commit()
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"Removed typing access from {role.mention}. Members explicitly allowed as individuals can still type.",
+        ephemeral=True
+    )
+
+
+@channel_lock.command(name="enable", description="Lock this channel so everyone can view but only allowed members or roles can type.")
+async def channel_lock_enable(interaction: discord.Interaction):
+    if not can_manage_channel_lock(interaction):
+        return await interaction.response.send_message("You need Manage Channels permission.", ephemeral=True)
+    if not isinstance(interaction.channel, discord.TextChannel):
+        return await interaction.response.send_message("Use this in a text channel.", ephemeral=True)
+    channel = interaction.channel
+    if not channel.permissions_for(interaction.guild.default_role).view_channel:
+        return await interaction.response.send_message("This channel is not visible to @everyone. Make it visible first.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    everyone = channel.overwrites_for(interaction.guild.default_role)
+    everyone.view_channel = True
+    everyone.send_messages = False
+    await channel.set_permissions(interaction.guild.default_role, overwrite=everyone,
+                                  reason=f"Channel typing lock enabled by {interaction.user}")
+    await interaction.followup.send(
+        "Channel lock enabled. Everyone can view, but typing is restricted. Use /channel-lock add or /channel-lock add-role to grant access.",
         ephemeral=True
     )
 
@@ -556,6 +581,7 @@ async def channel_lock_unlock(interaction: discord.Interaction):
     if not isinstance(interaction.channel, discord.TextChannel):
         return await interaction.response.send_message("Use this in a text channel.", ephemeral=True)
     channel = interaction.channel
+    await interaction.response.defer(ephemeral=True)
     default_overwrite = channel.overwrites_for(interaction.guild.default_role)
     default_overwrite.send_messages = None
     if default_overwrite.is_empty():
@@ -587,7 +613,12 @@ async def channel_lock_unlock(interaction: discord.Interaction):
     db.execute("DELETE FROM channel_lock_members WHERE channel_id=?", (channel.id,))
     db.execute("DELETE FROM channel_lock_roles WHERE channel_id=?", (channel.id,))
     db.commit()
-    await interaction.response.send_message("Channel unlocked. Everyone can type again, subject to their normal role permissions.", ephemeral=True)
+    await interaction.followup.send("Channel unlocked. Everyone can type again, subject to their normal role permissions.", ephemeral=True)
+
+
+@channel_lock.command(name="disable", description="Disable the typing lock and restore normal channel permissions.")
+async def channel_lock_disable(interaction: discord.Interaction):
+    await channel_lock_unlock(interaction)
 
 
 bot.tree.add_command(channel_lock)
