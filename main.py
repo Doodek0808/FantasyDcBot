@@ -257,11 +257,25 @@ class TicketCloseView(discord.ui.View):
         await interaction.followup.send("Ticket closed.", ephemeral=True)
 
 
+class PurchasePaymentView(discord.ui.View):
+    def __init__(self, panel: "TicketPanelView"):
+        super().__init__(timeout=180)
+        self.panel = panel
+
+    @discord.ui.button(label="PayPal", style=discord.ButtonStyle.primary, emoji="💳")
+    async def paypal(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.panel.create_ticket(interaction, "purchase", "PayPal")
+
+    @discord.ui.button(label="Crypto", style=discord.ButtonStyle.success, emoji="₿")
+    async def crypto(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.panel.create_ticket(interaction, "purchase", "Crypto")
+
+
 class TicketPanelView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    async def create_ticket(self, interaction: discord.Interaction, ticket_type: str):
+    async def create_ticket(self, interaction: discord.Interaction, ticket_type: str, payment_method: str | None = None):
         guild = interaction.guild
         if not guild:
             return await interaction.response.send_message("Tickets can only be opened inside a server.", ephemeral=True)
@@ -311,9 +325,12 @@ class TicketPanelView(discord.ui.View):
             )
             db.commit()
             title = "Client purchase ticket" if ticket_type == "purchase" else "Support ticket"
-            description = ("Tell us what you would like to purchase and include any relevant details."
-                           if ticket_type == "purchase" else
-                           "Describe the issue you need help with and our team will assist.")
+            description = (
+                f"**Selected payment method:** {payment_method}\\n\\nTell us what you would like to purchase and include any relevant details. "
+                "A staff member will provide the correct payment instructions in this ticket. Do not send payment until staff confirms the details."
+                if ticket_type == "purchase" else
+                "Describe the issue you need help with and our team will assist."
+            )
             embed = discord.Embed(
                 title=f"🎫 {title}",
                 description=f"Welcome {interaction.user.mention}. This channel is private to you, ticket managers and the bot.\n\n{description}\n\nPress **Close ticket** when it is resolved.",
@@ -334,7 +351,16 @@ class TicketPanelView(discord.ui.View):
 
     @discord.ui.button(label="Client purchase", style=discord.ButtonStyle.success, emoji="🛒", custom_id="fantasy_ticket_purchase_v1")
     async def purchase_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.create_ticket(interaction, "purchase")
+        embed = discord.Embed(
+            title="Choose a payment method",
+            description="Select how you intend to pay for your purchase.",
+            color=discord.Color.blurple(),
+        )
+        await interaction.response.send_message(
+            embed=embed,
+            view=PurchasePaymentView(self),
+            ephemeral=True,
+        )
 
     @discord.ui.button(label="Support", style=discord.ButtonStyle.primary, emoji="🛠️", custom_id="fantasy_ticket_support_v1")
     async def support_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
