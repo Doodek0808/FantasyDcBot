@@ -39,7 +39,11 @@ def _check_fantasy_license_api():
         return
     request = urllib.request.Request(
         FANTASY_COSMETIC_API_URL,
-        headers={"Authorization": f"Bearer {DISCORD_BOT_API_KEY}"},
+        headers={
+            "Authorization": f"Bearer {DISCORD_BOT_API_KEY}",
+            "User-Agent": "FantasyDiscordBot/1.0",
+            "Accept": "application/json",
+        },
         method="GET",
     )
     try:
@@ -273,7 +277,12 @@ def _issue_fantasy_license(player: str, duration: str):
     request = urllib.request.Request(
         FANTASY_COSMETIC_API_URL,
         data=payload,
-        headers={"Authorization": f"Bearer {DISCORD_BOT_API_KEY}", "Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bearer {DISCORD_BOT_API_KEY}",
+            "Content-Type": "application/json",
+            "User-Agent": "FantasyDiscordBot/1.0",
+            "Accept": "application/json",
+        },
         method="POST",
     )
     try:
