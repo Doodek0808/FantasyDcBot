@@ -194,6 +194,21 @@ CREATE TABLE IF NOT EXISTS ticket_roles (
 """)
 db.commit()
 
+db.execute("""
+CREATE TABLE IF NOT EXISTS ticket_purchase_cooldowns (
+    guild_id INTEGER PRIMARY KEY,
+    duration_seconds INTEGER NOT NULL,
+    repeat_enabled INTEGER NOT NULL DEFAULT 0
+)
+""")
+db.execute("""
+CREATE TABLE IF NOT EXISTS ticket_purchase_cooldown_state (
+    guild_id INTEGER PRIMARY KEY,
+    cooldown_until REAL NOT NULL
+)
+""")
+db.commit()
+
 # Upgrade existing databases without losing ticket records.
 ticket_columns = {row["name"] for row in db.execute("PRAGMA table_info(tickets)").fetchall()}
 if "ticket_type" not in ticket_columns:
@@ -582,6 +597,26 @@ class TicketPanelView(discord.ui.View):
         guild = interaction.guild
         if not guild:
             return await interaction.response.send_message("Tickets can only be opened inside a server.", ephemeral=True)
+
+        # Purchase cooldowns only affect purchase tickets, never support tickets.
+        if ticket_type == "purchase":
+            cooldown = db.execute(
+                "SELECT cooldown_until FROM ticket_purchase_cooldown_state WHERE guild_id=?",
+                (guild.id,),
+            ).fetchone()
+            now = datetime.now(timezone.utc).timestamp()
+            if cooldown and cooldown["cooldown_until"] > now:
+                remaining = max(1, int(cooldown["cooldown_until"] - now + 0.999))
+                if remaining >= 3600:
+                    wait_text = f"{remaining // 3600}h {(remaining % 3600) // 60}m"
+                elif remaining >= 60:
+                    wait_text = f"{remaining // 60}m {remaining % 60}s"
+                else:
+                    wait_text = f"{remaining}s"
+                return await interaction.response.send_message(
+                    f"New purchase tickets are on cooldown. Please wait **{wait_text}** before buying.",
+                    ephemeral=True,
+                )
         existing = db.execute(
             "SELECT channel_id FROM tickets WHERE guild_id=? AND opener_id=? AND status='open'",
             (guild.id, interaction.user.id),
@@ -627,6 +662,24 @@ class TicketPanelView(discord.ui.View):
                 (ticket_channel.id, guild.id, interaction.user.id, datetime.now(timezone.utc).isoformat(), ticket_type, payment_method),
             )
             db.commit()
+
+            # Start the configured cooldown after a purchase ticket is successfully created.
+            if ticket_type == "purchase":
+                cooldown_cfg = db.execute(
+                    "SELECT duration_seconds,repeat_enabled FROM ticket_purchase_cooldowns WHERE guild_id=?",
+                    (guild.id,),
+                ).fetchone()
+                if cooldown_cfg:
+                    until = datetime.now(timezone.utc).timestamp() + cooldown_cfg["duration_seconds"]
+                    db.execute(
+                        "INSERT INTO ticket_purchase_cooldown_state (guild_id,cooldown_until) VALUES (?,?) "
+                        "ON CONFLICT(guild_id) DO UPDATE SET cooldown_until=excluded.cooldown_until",
+                        (guild.id, until),
+                    )
+                    if not cooldown_cfg["repeat_enabled"]:
+                        db.execute("DELETE FROM ticket_purchase_cooldowns WHERE guild_id=?", (guild.id,))
+                    db.commit()
+
             title = "Client purchase ticket" if ticket_type == "purchase" else "Support ticket"
             description = (
                 f"**Selected payment method:** {payment_method}\n\nChoose a duration and submit your Minecraft Java username below. "
@@ -677,6 +730,56 @@ class TicketPanelView(discord.ui.View):
 ticket = app_commands.Group(name="ticket", description="Open, close and configure support tickets.")
 ticket_roles = app_commands.Group(name="role", description="Configure stackable ticket access roles.")
 ticket.add_command(ticket_roles)
+
+
+@ticket.command(name="cooldown", description="Set a cooldown between purchase tickets.")
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.choices(unit=[
+    app_commands.Choice(name="Seconds", value="seconds"),
+    app_commands.Choice(name="Minutes", value="minutes"),
+    app_commands.Choice(name="Hours", value="hours"),
+])
+async def ticket_cooldown(
+    interaction: discord.Interaction,
+    duration: app_commands.Range[int, 1, 720],
+    unit: app_commands.Choice[str],
+    repeat: bool = False,
+):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command inside a server.", ephemeral=True)
+
+    multiplier = {"seconds": 1, "minutes": 60, "hours": 3600}[unit.value]
+    duration_seconds = duration * multiplier
+    db.execute(
+        "INSERT INTO ticket_purchase_cooldowns (guild_id,duration_seconds,repeat_enabled) VALUES (?,?,?) "
+        "ON CONFLICT(guild_id) DO UPDATE SET duration_seconds=excluded.duration_seconds,repeat_enabled=excluded.repeat_enabled",
+        (interaction.guild.id, duration_seconds, int(repeat)),
+    )
+    db.commit()
+
+    if duration_seconds >= 3600:
+        duration_text = f"{duration_seconds // 3600} hour(s)"
+    elif duration_seconds >= 60:
+        duration_text = f"{duration_seconds // 60} minute(s)"
+    else:
+        duration_text = f"{duration_seconds} second(s)"
+    mode_text = "after every purchase ticket" if repeat else "once after the next purchase ticket"
+    await interaction.response.send_message(
+        f"Purchase cooldown set to **{duration_text}**. It will apply {mode_text}. "
+        "Use /ticket cooldown-disable to turn it off.",
+        ephemeral=True,
+    )
+
+
+@ticket.command(name="cooldown-disable", description="Disable the purchase ticket cooldown.")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def ticket_cooldown_disable(interaction: discord.Interaction):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use this command inside a server.", ephemeral=True)
+    db.execute("DELETE FROM ticket_purchase_cooldowns WHERE guild_id=?", (interaction.guild.id,))
+    db.execute("DELETE FROM ticket_purchase_cooldown_state WHERE guild_id=?", (interaction.guild.id,))
+    db.commit()
+    await interaction.response.send_message("Purchase ticket cooldown disabled.", ephemeral=True)
 
 
 @ticket.command(name="setup", description="Create or update the ticket panel.")
