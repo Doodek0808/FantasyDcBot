@@ -254,11 +254,33 @@ def _issue_fantasy_license(player: str, duration: str):
         with urllib.request.urlopen(request, timeout=25) as response:
             result = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        raw_body = ""
+        request_id = None
         try:
-            details = json.loads(exc.read().decode("utf-8"))
-            message = details.get("error", "The license service rejected the request.")
+            raw_body = exc.read().decode("utf-8", errors="replace")
+            details = json.loads(raw_body) if raw_body else {}
+            if isinstance(details, dict):
+                message = details.get("error")
+                request_id = details.get("requestId")
+                if not isinstance(message, str) or not message.strip():
+                    errors = details.get("errors")
+                    if isinstance(errors, list) and errors:
+                        first_error = errors[0]
+                        message = first_error.get("message") if isinstance(first_error, dict) else str(first_error)
+            else:
+                message = None
         except Exception:
-            message = "The license service rejected the request."
+            message = None
+        if not isinstance(message, str) or not message.strip():
+            message = f"The license service returned an unreadable HTTP {exc.code} response."
+        safe_body = " ".join(raw_body.split())[:1200]
+        print(
+            f"[LICENSE API] HTTP {exc.code}; request_id={request_id or 'none'}; "
+            f"response={safe_body or '<empty>'}",
+            flush=True,
+        )
+        if request_id:
+            message = f"{message} (reference {request_id})"
         raise LicenseAPIError(message, exc.code) from exc
     if not isinstance(result, dict):
         raise RuntimeError("The license service returned an invalid response.")
