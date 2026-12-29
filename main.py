@@ -1015,7 +1015,7 @@ async def on_ready():
     global _license_api_checked
     if not _license_api_checked:
         _license_api_checked = True
-        await asyncio.to_thread(_check_fantasy_license_api)
+        asyncio.create_task(asyncio.to_thread(_check_fantasy_license_api))
 
     # Remove legacy blanket support-role overwrites from existing tickets.
     # Keep manager access, because managers are the configured ticket administrators.
