@@ -1621,6 +1621,267 @@ async def run_exact_automation(message: discord.Message, action: str, value: str
 
 
 
+
+# Fantasy Client moderation API helpers.
+def _fantasy_api_request(method: str = "GET", payload: dict | None = None):
+    if not re.fullmatch(r"[a-f0-9]{64}", DISCORD_BOT_API_KEY):
+        raise LicenseAPIError("The Fantasy API key is missing or malformed.", 401)
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request = urllib.request.Request(
+        FANTASY_COSMETIC_API_URL, data=data,
+        headers={"Authorization": f"Bearer {DISCORD_BOT_API_KEY}", "Content-Type": "application/json",
+                 "User-Agent": "FantasyDiscordBot/1.0", "Accept": "application/json"},
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            details = json.loads(exc.read().decode("utf-8", errors="replace"))
+            message = details.get("error", f"Fantasy API returned HTTP {exc.code}.") if isinstance(details, dict) else f"Fantasy API returned HTTP {exc.code}."
+        except Exception:
+            message = f"Fantasy API returned HTTP {exc.code}."
+        raise LicenseAPIError(str(message), exc.code) from exc
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        raise LicenseAPIError(f"Could not contact the Fantasy API: {type(exc).__name__}.", 503) from exc
+    if not isinstance(result, dict):
+        raise LicenseAPIError("Fantasy API returned an invalid response.", 502)
+    return result
+
+
+async def fantasy_api_request(method: str = "GET", payload: dict | None = None):
+    return await asyncio.to_thread(_fantasy_api_request, method, payload)
+
+
+async def fantasy_resolve_owner(player: str) -> dict:
+    compact = player.replace("-", "")
+    if re.fullmatch(r"[a-fA-F0-9]{32}", compact):
+        owner = f"{compact[:8]}-{compact[8:12]}-{compact[12:16]}-{compact[16:20]}-{compact[20:]}"
+        return {"owner": owner, "name": player}
+    result = await fantasy_api_request("POST", {"type": "resolve", "player": player})
+    resolved = result.get("player")
+    if not isinstance(resolved, dict) or not isinstance(resolved.get("owner"), str):
+        raise LicenseAPIError("The Fantasy API did not return a valid player UUID.", 502)
+    return resolved
+
+
+fantasy = app_commands.Group(name="fantasy", description="Manage Fantasy Client licenses and moderation.")
+fantasy_license = app_commands.Group(name="license", description="Issue, revoke and inspect Fantasy licenses.")
+fantasy_admin = app_commands.Group(name="admin", description="Manage Fantasy administrator access.")
+
+
+@fantasy.command(name="status", description="Show live Fantasy Client moderation status.")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def fantasy_status(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        data = await fantasy_api_request()
+        embed = discord.Embed(title="Fantasy Client status", color=discord.Color.blurple())
+        embed.add_field(name="Integrity lock", value="Enabled" if data.get("enabled") else "Disabled")
+        embed.add_field(name="License requirement", value="Enabled" if data.get("licensesRequired") else "Disabled")
+        embed.add_field(name="Blacklist entries", value=str(len(data.get("entries", []))))
+        embed.add_field(name="Active licenses", value=str(len(data.get("licenses", []))))
+        embed.add_field(name="Admin accounts", value=str(len(data.get("admins", []))))
+        embed.add_field(name="Full API access", value="Confirmed" if data.get("fullAccess") else "Unavailable")
+        await interaction.followup.send(embed=embed, ephemeral=True)
+    except Exception as exc:
+        await interaction.followup.send(f"Fantasy API error: {exc}", ephemeral=True)
+
+
+@fantasy.command(name="blacklist", description="Show recent Fantasy blacklist entries.")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def fantasy_blacklist(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        entries = (await fantasy_api_request()).get("entries", [])
+        if not entries:
+            return await interaction.followup.send("The Fantasy blacklist is empty.", ephemeral=True)
+        lines = [f"**{e.get('name') or 'Unknown'}** | {e.get('owner', 'unknown')}" +
+                 (f" | {e.get('reason')}" if e.get("reason") else "") for e in entries[:20]]
+        embed = discord.Embed(title=f"Fantasy blacklist ({len(entries)} total)", description="\n".join(lines)[:4000], color=discord.Color.red())
+        await interaction.followup.send(embed=embed, ephemeral=True)
+    except Exception as exc:
+        await interaction.followup.send(f"Fantasy API error: {exc}", ephemeral=True)
+
+
+@fantasy.command(name="block", description="Block a Minecraft account from Fantasy Client.")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def fantasy_block(interaction: discord.Interaction, player: str, reason: str = "Blocked by Discord staff"):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await fantasy_api_request("POST", {"type": "block", "player": player, "reason": reason})
+        await interaction.followup.send(f"Blocked {player} from Fantasy Client.", ephemeral=True)
+    except Exception as exc:
+        await interaction.followup.send(f"Could not block player: {exc}", ephemeral=True)
+
+
+@fantasy.command(name="unblock", description="Remove a Minecraft account from the Fantasy blacklist.")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def fantasy_unblock(interaction: discord.Interaction, player: str):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        resolved = await fantasy_resolve_owner(player)
+        await fantasy_api_request("POST", {"type": "unblock", "owner": resolved["owner"]})
+        await interaction.followup.send(f"Unblocked {resolved.get('name') or player}.", ephemeral=True)
+    except Exception as exc:
+        await interaction.followup.send(f"Could not unblock player: {exc}", ephemeral=True)
+
+
+@fantasy.command(name="resolve", description="Look up a Minecraft username or UUID.")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def fantasy_resolve(interaction: discord.Interaction, player: str):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        resolved = await fantasy_resolve_owner(player)
+        await interaction.followup.send(f"{resolved.get('name') or player}\nUUID: {resolved['owner']}", ephemeral=True)
+    except Exception as exc:
+        await interaction.followup.send(f"Player lookup failed: {exc}", ephemeral=True)
+
+
+@fantasy_license.command(name="issue", description="Issue a Fantasy Client license key.")
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.choices(duration=[app_commands.Choice(name="1 month", value="month"), app_commands.Choice(name="Lifetime", value="permanent")])
+async def fantasy_license_issue(interaction: discord.Interaction, player: str, duration: app_commands.Choice[str]):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        data = await fantasy_api_request("POST", {"type": "license_issue", "player": player, "duration": duration.value})
+        issued = data.get("issued") or {}
+        token = issued.get("token")
+        if not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{64}", token):
+            raise LicenseAPIError("The API did not return a valid license key.", 502)
+        await interaction.followup.send(f"License created for {issued.get('name', player)} ({issued.get('kind', 'License')}).\nKey: {token}", ephemeral=True)
+    except Exception as exc:
+        await interaction.followup.send(f"License issue failed: {exc}", ephemeral=True)
+
+
+@fantasy_license.command(name="revoke", description="Revoke a license by Minecraft username or UUID.")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def fantasy_license_revoke(interaction: discord.Interaction, player: str):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        resolved = await fantasy_resolve_owner(player)
+        await fantasy_api_request("POST", {"type": "license_revoke", "owner": resolved["owner"]})
+        await interaction.followup.send(f"Revoked the Fantasy license for {resolved.get('name') or player}.", ephemeral=True)
+    except Exception as exc:
+        await interaction.followup.send(f"License revoke failed: {exc}", ephemeral=True)
+
+
+@fantasy_license.command(name="list", description="List issued Fantasy Client licenses.")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def fantasy_license_list(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        licenses = (await fantasy_api_request()).get("licenses", [])
+        if not licenses:
+            return await interaction.followup.send("No Fantasy licenses found.", ephemeral=True)
+        lines = []
+        for item in licenses[:25]:
+            expires = item.get("expires")
+            expiry = "Lifetime" if not expires else f"<t:{int(expires) // 1000}:R>"
+            lines.append(f"{item.get('name') or 'Unknown'} | {item.get('owner')} | {expiry}")
+        embed = discord.Embed(title=f"Fantasy licenses ({len(licenses)})", description="\n".join(lines)[:4000], color=discord.Color.green())
+        await interaction.followup.send(embed=embed, ephemeral=True)
+    except Exception as exc:
+        await interaction.followup.send(f"Could not load licenses: {exc}", ephemeral=True)
+
+
+@fantasy_license.command(name="requirement", description="Enable or disable the license requirement.")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def fantasy_license_requirement(interaction: discord.Interaction, enabled: bool):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await fantasy_api_request("POST", {"type": "license_policy", "enabled": enabled})
+        await interaction.followup.send(f"Fantasy license requirement {'enabled' if enabled else 'disabled'}.", ephemeral=True)
+    except Exception as exc:
+        await interaction.followup.send(f"Could not update license policy: {exc}", ephemeral=True)
+
+
+@fantasy_admin.command(name="grant", description="Grant Fantasy Client administrator access.")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def fantasy_admin_grant(interaction: discord.Interaction, player: str):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        data = await fantasy_api_request("POST", {"type": "admin_grant", "player": player})
+        issued = data.get("issued") or {}
+        token = issued.get("token")
+        if not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{64}", token):
+            raise LicenseAPIError("The API did not return a valid administrator key.", 502)
+        await interaction.followup.send(f"Admin access granted to {issued.get('name', player)}. Sign-in key: {token}", ephemeral=True)
+    except Exception as exc:
+        await interaction.followup.send(f"Admin grant failed: {exc}", ephemeral=True)
+
+
+@fantasy_admin.command(name="revoke", description="Revoke Fantasy Client administrator access.")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def fantasy_admin_revoke(interaction: discord.Interaction, player: str):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        resolved = await fantasy_resolve_owner(player)
+        await fantasy_api_request("POST", {"type": "admin_revoke", "owner": resolved["owner"]})
+        await interaction.followup.send(f"Revoked Fantasy administrator access for {resolved.get('name') or player}.", ephemeral=True)
+    except Exception as exc:
+        await interaction.followup.send(f"Admin revoke failed: {exc}", ephemeral=True)
+
+
+@fantasy_admin.command(name="list", description="List Fantasy Client administrators.")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def fantasy_admin_list(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        admins = (await fantasy_api_request()).get("admins", [])
+        if not admins:
+            return await interaction.followup.send("No Fantasy administrators found.", ephemeral=True)
+        lines = [f"{item.get('name') or 'Unknown'} | {item.get('owner')}" for item in admins[:25]]
+        embed = discord.Embed(title=f"Fantasy administrators ({len(admins)})", description="\n".join(lines)[:4000], color=discord.Color.blurple())
+        await interaction.followup.send(embed=embed, ephemeral=True)
+    except Exception as exc:
+        await interaction.followup.send(f"Could not load administrators: {exc}", ephemeral=True)
+
+
+@fantasy.command(name="integrity", description="Enable or disable the Fantasy integrity lock.")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def fantasy_integrity(interaction: discord.Interaction, enabled: bool):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await fantasy_api_request("POST", {"type": "integrity_lock", "enabled": enabled})
+        await interaction.followup.send(f"Fantasy integrity lock {'enabled' if enabled else 'disabled'}.", ephemeral=True)
+    except Exception as exc:
+        await interaction.followup.send(f"Could not update integrity lock: {exc}", ephemeral=True)
+
+
+@fantasy.command(name="label", description="Change a blacklisted account's displayed name.")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def fantasy_label(interaction: discord.Interaction, player: str, name: str):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        resolved = await fantasy_resolve_owner(player)
+        await fantasy_api_request("POST", {"type": "label", "owner": resolved["owner"], "name": name})
+        await interaction.followup.send(f"Updated blacklist label for {resolved['owner']} to {name}.", ephemeral=True)
+    except Exception as exc:
+        await interaction.followup.send(f"Could not update label: {exc}", ephemeral=True)
+
+
+@fantasy.command(name="activity", description="Show recent Fantasy moderation activity.")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def fantasy_activity(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        activity = (await fantasy_api_request()).get("activity", [])
+        if not activity:
+            return await interaction.followup.send("No recent Fantasy moderation activity.", ephemeral=True)
+        lines = [f"<t:{int(item.get('created', 0)) // 1000}:R> | {item.get('actor', 'unknown')} | {item.get('action', 'unknown')}" for item in activity[:20]]
+        embed = discord.Embed(title="Recent Fantasy activity", description="\n".join(lines)[:4000], color=discord.Color.blurple())
+        await interaction.followup.send(embed=embed, ephemeral=True)
+    except Exception as exc:
+        await interaction.followup.send(f"Could not load activity: {exc}", ephemeral=True)
+
+
+fantasy.add_command(fantasy_license)
+fantasy.add_command(fantasy_admin)
+bot.tree.add_command(fantasy)
+
+
 @bot.tree.command(name="automod", description="Enable or disable AutoMod and invite blocking.")
 @app_commands.checks.has_permissions(manage_guild=True)
 async def automod(interaction: discord.Interaction, enabled: bool, block_invites: bool = True):
