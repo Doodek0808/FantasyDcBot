@@ -732,7 +732,7 @@ ticket_roles = app_commands.Group(name="role", description="Configure stackable 
 ticket.add_command(ticket_roles)
 
 
-@ticket.command(name="cooldown", description="Set a cooldown between purchase tickets.")
+@ticket.command(name="cooldown", description="Set or disable the purchase ticket cooldown.")
 @app_commands.checks.has_permissions(manage_guild=True)
 @app_commands.choices(unit=[
     app_commands.Choice(name="Seconds", value="seconds"),
@@ -741,15 +741,31 @@ ticket.add_command(ticket_roles)
 ])
 async def ticket_cooldown(
     interaction: discord.Interaction,
-    duration: app_commands.Range[int, 1, 720],
-    unit: app_commands.Choice[str],
+    duration: str,
+    unit: app_commands.Choice[str] | None = None,
     repeat: bool = False,
 ):
     if not interaction.guild:
         return await interaction.response.send_message("Use this command inside a server.", ephemeral=True)
 
+    if duration.strip().casefold() == "disable":
+        db.execute("DELETE FROM ticket_purchase_cooldowns WHERE guild_id=?", (interaction.guild.id,))
+        db.execute("DELETE FROM ticket_purchase_cooldown_state WHERE guild_id=?", (interaction.guild.id,))
+        db.commit()
+        return await interaction.response.send_message("Purchase ticket cooldown disabled.", ephemeral=True)
+
+    if not re.fullmatch(r"\\d{1,6}", duration.strip()) or unit is None:
+        return await interaction.response.send_message(
+            "Enter a number and choose seconds, minutes or hours. To disable it, use /ticket cooldown disable.",
+            ephemeral=True,
+        )
+
+    amount = int(duration)
+    if amount < 1 or amount > 720:
+        return await interaction.response.send_message("Duration must be between 1 and 720 units.", ephemeral=True)
+
     multiplier = {"seconds": 1, "minutes": 60, "hours": 3600}[unit.value]
-    duration_seconds = duration * multiplier
+    duration_seconds = amount * multiplier
     db.execute(
         "INSERT INTO ticket_purchase_cooldowns (guild_id,duration_seconds,repeat_enabled) VALUES (?,?,?) "
         "ON CONFLICT(guild_id) DO UPDATE SET duration_seconds=excluded.duration_seconds,repeat_enabled=excluded.repeat_enabled",
@@ -765,21 +781,9 @@ async def ticket_cooldown(
         duration_text = f"{duration_seconds} second(s)"
     mode_text = "after every purchase ticket" if repeat else "once after the next purchase ticket"
     await interaction.response.send_message(
-        f"Purchase cooldown set to **{duration_text}**. It will apply {mode_text}. "
-        "Use /ticket cooldown-disable to turn it off.",
+        f"Purchase cooldown set to **{duration_text}**. It will apply {mode_text}.",
         ephemeral=True,
     )
-
-
-@ticket.command(name="cooldown-disable", description="Disable the purchase ticket cooldown.")
-@app_commands.checks.has_permissions(manage_guild=True)
-async def ticket_cooldown_disable(interaction: discord.Interaction):
-    if not interaction.guild:
-        return await interaction.response.send_message("Use this command inside a server.", ephemeral=True)
-    db.execute("DELETE FROM ticket_purchase_cooldowns WHERE guild_id=?", (interaction.guild.id,))
-    db.execute("DELETE FROM ticket_purchase_cooldown_state WHERE guild_id=?", (interaction.guild.id,))
-    db.commit()
-    await interaction.response.send_message("Purchase ticket cooldown disabled.", ephemeral=True)
 
 
 @ticket.command(name="setup", description="Create or update the ticket panel.")
