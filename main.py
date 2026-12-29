@@ -742,7 +742,7 @@ ticket.add_command(ticket_roles)
 async def ticket_cooldown(
     interaction: discord.Interaction,
     duration: str,
-    unit: app_commands.Choice[str] | None = None,
+    unit: app_commands.Choice[str] = None,
     repeat: bool = False,
 ):
     if not interaction.guild:
