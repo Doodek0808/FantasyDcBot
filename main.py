@@ -322,7 +322,7 @@ class PurchasePaymentView(discord.ui.View):
     async def paypal(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.panel.create_ticket(interaction, "purchase", "PayPal")
 
-    @discord.ui.button(label="Crypto", style=discord.ButtonStyle.success, emoji="₿")
+    @discord.ui.button(label="Crypto", style=discord.ButtonStyle.success)
     async def crypto(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.panel.create_ticket(interaction, "purchase", "Crypto")
 
