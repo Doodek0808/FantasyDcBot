@@ -30,6 +30,32 @@ DB_PATH = os.getenv("DATABASE_PATH", "fantasy_bot.db")
 FANTASY_COSMETIC_API_URL = os.getenv("FANTASY_COSMETIC_API_URL", "https://fantasy-cosmetic-sync.leonardopetrovic2127.workers.dev/moderation/api")
 DISCORD_BOT_API_KEY = os.getenv("DISCORD_BOT_API_KEY", "")
 
+_license_api_checked = False
+
+
+def _check_fantasy_license_api():
+    if not re.fullmatch(r"[a-f0-9]{64}", DISCORD_BOT_API_KEY):
+        print("[LICENSE API] Startup check failed: DISCORD_BOT_API_KEY is missing or malformed.", flush=True)
+        return
+    request = urllib.request.Request(
+        FANTASY_COSMETIC_API_URL,
+        headers={"Authorization": f"Bearer {DISCORD_BOT_API_KEY}"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=12) as response:
+            print(f"[LICENSE API] Unexpected startup-check response: HTTP {response.status}.", flush=True)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 405:
+            print("[LICENSE API] Startup check passed: Worker route and Discord API key authentication are valid.", flush=True)
+        elif exc.code == 401:
+            print("[LICENSE API] Startup check failed: Cloudflare rejected DISCORD_BOT_API_KEY (HTTP 401).", flush=True)
+        else:
+            body = " ".join(exc.read().decode("utf-8", errors="replace").split())[:500]
+            print(f"[LICENSE API] Startup check returned HTTP {exc.code}: {body or '<empty>'}", flush=True)
+    except Exception as exc:
+        print(f"[LICENSE API] Startup check could not reach Worker: {type(exc).__name__}: {exc}", flush=True)
+
 if not TOKEN:
     raise RuntimeError("Set DISCORD_TOKEN in your hosting environment.")
 
@@ -986,6 +1012,11 @@ bot.tree.add_command(ticket)
 
 @bot.event
 async def on_ready():
+    global _license_api_checked
+    if not _license_api_checked:
+        _license_api_checked = True
+        await asyncio.to_thread(_check_fantasy_license_api)
+
     # Remove legacy blanket support-role overwrites from existing tickets.
     # Keep manager access, because managers are the configured ticket administrators.
     for row in db.execute("SELECT channel_id,guild_id FROM tickets").fetchall():
