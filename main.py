@@ -754,7 +754,7 @@ async def ticket_cooldown(
         db.commit()
         return await interaction.response.send_message("Purchase ticket cooldown disabled.", ephemeral=True)
 
-    if not re.fullmatch(r"\\d{1,6}", duration.strip()) or unit is None:
+    if not re.fullmatch(r"\d{1,6}", duration.strip()) or unit is None:
         return await interaction.response.send_message(
             "Enter a number and choose seconds, minutes or hours. To disable it, use /ticket cooldown disable.",
             ephemeral=True,
