@@ -4,6 +4,10 @@ import sqlite3
 import sys
 import logging
 import faulthandler
+import asyncio
+import json
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone, timedelta
 from discord.ext import tasks
 
@@ -23,6 +27,8 @@ from discord.ext import commands
 TOKEN = os.getenv("DISCORD_TOKEN")
 GUILD_ID = os.getenv("GUILD_ID")
 DB_PATH = os.getenv("DATABASE_PATH", "fantasy_bot.db")
+FANTASY_COSMETIC_API_URL = os.getenv("FANTASY_COSMETIC_API_URL", "https://fantasy-cosmetic-sync.leonardopetrovic2127.workers.dev/moderation/api")
+DISCORD_BOT_API_KEY = os.getenv("DISCORD_BOT_API_KEY", "")
 
 if not TOKEN:
     raise RuntimeError("Set DISCORD_TOKEN in your hosting environment.")
@@ -114,6 +120,7 @@ class FantasyBot(commands.Bot):
             await self.tree.sync()
         self.add_view(TicketPanelView())
         self.add_view(TicketCloseView())
+        self.add_view(PurchaseTicketView())
         if not temp_ban_expiry.is_running():
             temp_ban_expiry.start()
 
@@ -163,6 +170,17 @@ if "ticket_type" not in ticket_columns:
     db.execute("ALTER TABLE tickets ADD COLUMN ticket_type TEXT NOT NULL DEFAULT 'support'")
     db.commit()
 
+for column, definition in {
+    "payment_method": "TEXT",
+    "purchase_duration": "TEXT",
+    "minecraft_username": "TEXT",
+    "license_key": "TEXT",
+    "issue_status": "TEXT NOT NULL DEFAULT 'pending'",
+}.items():
+    if column not in ticket_columns:
+        db.execute(f"ALTER TABLE tickets ADD COLUMN {column} {definition}")
+db.commit()
+
 # Migrate the old single support role into the new stackable role system.
 for old_setting in db.execute("SELECT guild_id,support_role_id FROM ticket_settings WHERE support_role_id IS NOT NULL").fetchall():
     db.execute(
@@ -185,6 +203,44 @@ def is_ticket_manager(member: discord.Member):
         return True
     configured = set(ticket_role_ids(member.guild.id, "manager"))
     return any(role.id in configured for role in member.roles)
+
+
+class LicenseAPIError(Exception):
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+
+def _issue_fantasy_license(player: str, duration: str):
+    if not re.fullmatch(r"[a-f0-9]{64}", DISCORD_BOT_API_KEY):
+        raise LicenseAPIError("The Discord license API key is missing or invalid.", 401)
+    payload = json.dumps({"type": "license_issue", "player": player, "duration": duration}).encode("utf-8")
+    request = urllib.request.Request(
+        FANTASY_COSMETIC_API_URL,
+        data=payload,
+        headers={"Authorization": f"Bearer {DISCORD_BOT_API_KEY}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            details = json.loads(exc.read().decode("utf-8"))
+            message = details.get("error", "The license service rejected the request.")
+        except Exception:
+            message = "The license service rejected the request."
+        raise LicenseAPIError(message, exc.code) from exc
+    if not isinstance(result, dict):
+        raise RuntimeError("The license service returned an invalid response.")
+    issued = result.get("issued")
+    if not isinstance(issued, dict) or not re.fullmatch(r"[a-f0-9]{64}", str(issued.get("token", ""))):
+        raise RuntimeError("The license service did not return a valid license key.")
+    return issued
+
+
+async def issue_fantasy_license(player: str, duration: str):
+    return await asyncio.to_thread(_issue_fantasy_license, player, duration)
 
 
 async def apply_ticket_role_permissions(channel: discord.TextChannel, closed: bool):
@@ -271,6 +327,167 @@ class PurchasePaymentView(discord.ui.View):
         await self.panel.create_ticket(interaction, "purchase", "Crypto")
 
 
+class PurchaseDetailsModal(discord.ui.Modal, title="Minecraft account details"):
+    minecraft_username = discord.ui.TextInput(
+        label="Minecraft Java username",
+        placeholder="Your exact Minecraft username",
+        min_length=3,
+        max_length=16,
+        required=True,
+    )
+
+    def __init__(self, channel_id: int, opener_id: int):
+        super().__init__(timeout=300)
+        self.channel_id = channel_id
+        self.opener_id = opener_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if interaction.user.id != self.opener_id or not isinstance(interaction.channel, discord.TextChannel) or interaction.channel.id != self.channel_id:
+            return await interaction.response.send_message("Only the ticket creator can set the Minecraft account.", ephemeral=True)
+        username = str(self.minecraft_username.value).strip()
+        if not re.fullmatch(r"[A-Za-z0-9_]{3,16}", username):
+            return await interaction.response.send_message("Enter a valid Minecraft Java username.", ephemeral=True)
+        db.execute(
+            "UPDATE tickets SET minecraft_username=? WHERE channel_id=? AND opener_id=? AND ticket_type='purchase'",
+            (username, self.channel_id, self.opener_id),
+        )
+        db.commit()
+        await interaction.response.send_message(f"Minecraft account saved as **{username}**.", ephemeral=True)
+
+
+class PurchaseTicketView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.select(
+        placeholder="Choose your license duration",
+        custom_id="fantasy_purchase_duration_v1",
+        min_values=1,
+        max_values=1,
+        options=[
+            discord.SelectOption(label="1 Month", value="month", description="License valid for one month"),
+            discord.SelectOption(label="Lifetime", value="permanent", description="Permanent license"),
+        ],
+    )
+    async def choose_duration(self, interaction: discord.Interaction, select: discord.ui.Select):
+        row = db.execute(
+            "SELECT opener_id,ticket_type FROM tickets WHERE channel_id=?",
+            (interaction.channel_id,),
+        ).fetchone()
+        if not row or row["ticket_type"] != "purchase" or row["opener_id"] != interaction.user.id:
+            return await interaction.response.send_message("Only the ticket creator can choose the duration.", ephemeral=True)
+        duration = select.values[0]
+        db.execute("UPDATE tickets SET purchase_duration=? WHERE channel_id=?", (duration, interaction.channel_id))
+        db.commit()
+        label = "1 Month" if duration == "month" else "Lifetime"
+        await interaction.response.send_message(f"License duration set to **{label}**.", ephemeral=True)
+
+    @discord.ui.button(
+        label="Set Minecraft username",
+        style=discord.ButtonStyle.secondary,
+        emoji="🎮",
+        custom_id="fantasy_purchase_username_v1",
+    )
+    async def set_username(self, interaction: discord.Interaction, button: discord.ui.Button):
+        row = db.execute(
+            "SELECT opener_id,ticket_type FROM tickets WHERE channel_id=?",
+            (interaction.channel_id,),
+        ).fetchone()
+        if not row or row["ticket_type"] != "purchase" or row["opener_id"] != interaction.user.id:
+            return await interaction.response.send_message("Only the ticket creator can set the Minecraft account.", ephemeral=True)
+        await interaction.response.send_modal(PurchaseDetailsModal(interaction.channel_id, interaction.user.id))
+
+    @discord.ui.button(
+        label="Payment received",
+        style=discord.ButtonStyle.success,
+        emoji="✅",
+        custom_id="fantasy_purchase_paid_v1",
+    )
+    async def payment_received(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.guild or not isinstance(interaction.user, discord.Member) or not is_ticket_manager(interaction.user):
+            return await interaction.response.send_message("Only configured ticket managers can confirm payment.", ephemeral=True)
+        row = db.execute(
+            "SELECT * FROM tickets WHERE channel_id=? AND guild_id=? AND ticket_type='purchase'",
+            (interaction.channel_id, interaction.guild.id),
+        ).fetchone()
+        if not row:
+            return await interaction.response.send_message("This is not a registered purchase ticket.", ephemeral=True)
+        if row["issue_status"] == "issued" and row["license_key"]:
+            return await interaction.response.send_message("A license has already been issued for this ticket.", ephemeral=True)
+        if row["issue_status"] == "processing":
+            return await interaction.response.send_message("A license request is already processing. Do not press again.", ephemeral=True)
+        if not row["purchase_duration"] or not row["minecraft_username"]:
+            return await interaction.response.send_message("The buyer must choose a duration and submit their Minecraft username first.", ephemeral=True)
+
+        changed = db.execute(
+            "UPDATE tickets SET issue_status='processing' WHERE channel_id=? AND issue_status='pending'",
+            (interaction.channel_id,),
+        ).rowcount
+        if changed != 1:
+            return await interaction.response.send_message("This purchase is already being processed or needs staff review.", ephemeral=True)
+        db.commit()
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        try:
+            issued = await issue_fantasy_license(row["minecraft_username"], row["purchase_duration"])
+        except LicenseAPIError as exc:
+            if exc.status in (400, 401, 403, 405):
+                db.execute("UPDATE tickets SET issue_status='pending' WHERE channel_id=? AND issue_status='processing'", (interaction.channel_id,))
+                db.commit()
+                await interaction.followup.send(f"License service rejected the request: {exc}", ephemeral=True)
+            else:
+                print(f"License API response uncertain for ticket {interaction.channel_id}: {exc!r}")
+                await interaction.followup.send("The license service response was uncertain. This ticket is locked against duplicate issuance and needs staff review.", ephemeral=True)
+            return
+        except Exception as exc:
+            print(f"License issuance failed for ticket {interaction.channel_id}: {exc!r}")
+            await interaction.followup.send("The license service did not return a confirmed result. This ticket is locked against duplicate issuance and needs staff review.", ephemeral=True)
+            return
+
+        license_key = issued["token"]
+        db.execute(
+            "UPDATE tickets SET issue_status='issued',license_key=? WHERE channel_id=? AND issue_status='processing'",
+            (license_key, interaction.channel_id),
+        )
+        db.commit()
+
+        duration_label = "1 Month" if row["purchase_duration"] == "month" else "Lifetime"
+        buyer = interaction.guild.get_member(row["opener_id"])
+        if buyer is None:
+            try:
+                buyer = await interaction.guild.fetch_member(row["opener_id"])
+            except discord.HTTPException:
+                buyer = None
+        delivery = discord.Embed(
+            title="Fantasy Client license",
+            description=(
+                f"**Minecraft account:** {issued.get('name') or row['minecraft_username']}\n"
+                f"**Duration:** {duration_label}\n\n"
+                f"**Your license key:**\n{license_key}\n\n"
+                "Keep this key private. Do not share it with anyone."
+            ),
+            color=discord.Color.green(),
+            timestamp=datetime.now(timezone.utc),
+        )
+        delivered_by_dm = False
+        if buyer:
+            try:
+                await buyer.send(embed=delivery)
+                delivered_by_dm = True
+            except discord.HTTPException:
+                pass
+        if not delivered_by_dm:
+            await interaction.channel.send(
+                content=f"<@{row['opener_id']}>",
+                embed=delivery,
+                allowed_mentions=discord.AllowedMentions(users=True, roles=False),
+            )
+        await interaction.followup.send(
+            "Payment confirmed and the license was issued. " + ("The key was sent by DM." if delivered_by_dm else "The buyer's private ticket contains the key because DMs were unavailable."),
+            ephemeral=True,
+        )
+
+
 class TicketPanelView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
@@ -320,14 +537,14 @@ class TicketPanelView(discord.ui.View):
                 reason=f"{label.title()} ticket opened by {interaction.user}",
             )
             db.execute(
-                "INSERT INTO tickets (channel_id,guild_id,opener_id,status,created_at,ticket_type) VALUES (?,?,?,'open',?,?)",
-                (ticket_channel.id, guild.id, interaction.user.id, datetime.now(timezone.utc).isoformat(), ticket_type),
+                "INSERT INTO tickets (channel_id,guild_id,opener_id,status,created_at,ticket_type,payment_method) VALUES (?,?,?,'open',?,?,?)",
+                (ticket_channel.id, guild.id, interaction.user.id, datetime.now(timezone.utc).isoformat(), ticket_type, payment_method),
             )
             db.commit()
             title = "Client purchase ticket" if ticket_type == "purchase" else "Support ticket"
             description = (
-                f"**Selected payment method:** {payment_method}\\n\\nTell us what you would like to purchase and include any relevant details. "
-                "A staff member will provide the correct payment instructions in this ticket. Do not send payment until staff confirms the details."
+                f"**Selected payment method:** {payment_method}\n\nChoose a duration and submit your Minecraft Java username below. "
+                "A ticket manager will provide payment instructions. Your license is only generated after staff confirms payment."
                 if ticket_type == "purchase" else
                 "Describe the issue you need help with and our team will assist."
             )
@@ -337,8 +554,13 @@ class TicketPanelView(discord.ui.View):
                 color=discord.Color.blurple(), timestamp=datetime.now(timezone.utc),
             )
             embed.set_footer(text=f"Ticket ID: {ticket_channel.id}")
-            await ticket_channel.send(content=interaction.user.mention, embed=embed, view=TicketCloseView(),
-                allowed_mentions=discord.AllowedMentions(users=True, roles=False))
+            if ticket_type == "purchase":
+                await ticket_channel.send(content=interaction.user.mention, embed=embed, view=PurchaseTicketView(),
+                    allowed_mentions=discord.AllowedMentions(users=True, roles=False))
+                await ticket_channel.send("Ticket controls", view=TicketCloseView())
+            else:
+                await ticket_channel.send(content=interaction.user.mention, embed=embed, view=TicketCloseView(),
+                    allowed_mentions=discord.AllowedMentions(users=True, roles=False))
             await interaction.followup.send(f"Your {label} ticket has been created: {ticket_channel.mention}", ephemeral=True)
         except Exception as exc:
             print(f"Ticket creation failed: {exc!r}")
