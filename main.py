@@ -214,7 +214,36 @@ class LicenseAPIError(Exception):
 def _issue_fantasy_license(player: str, duration: str):
     if not re.fullmatch(r"[a-f0-9]{64}", DISCORD_BOT_API_KEY):
         raise LicenseAPIError("The Discord license API key is missing or invalid.", 401)
-    payload = json.dumps({"type": "license_issue", "player": player, "duration": duration}).encode("utf-8")
+
+    # Resolve the entered Java username through Mojang first. The license
+    # backend receives the UUID, not the username.
+    username = player.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_]{3,16}", username):
+        raise LicenseAPIError("Enter a valid Minecraft Java username.", 400)
+    lookup = urllib.request.Request(
+        f"https://api.mojang.com/users/profiles/minecraft/{username}",
+        headers={"User-Agent": "FantasyDiscordBot/1.0"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(lookup, timeout=15) as response:
+            profile = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise LicenseAPIError("That Minecraft username was not found. Check the spelling and try again.", 400) from exc
+        raise LicenseAPIError("Mojang's username lookup is temporarily unavailable. Try again shortly.", 503) from exc
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        raise LicenseAPIError("Could not contact Mojang to look up that username. Try again shortly.", 503) from exc
+
+    raw_uuid = profile.get("id") if isinstance(profile, dict) else None
+    if not isinstance(raw_uuid, str) or not re.fullmatch(r"[a-fA-F0-9]{32}", raw_uuid):
+        raise LicenseAPIError("Mojang did not return a valid UUID for that username.", 400)
+    player_uuid = (
+        f"{raw_uuid[0:8]}-{raw_uuid[8:12]}-{raw_uuid[12:16]}-"
+        f"{raw_uuid[16:20]}-{raw_uuid[20:32]}"
+    )
+
+    payload = json.dumps({"type": "license_issue", "player": player_uuid, "duration": duration}).encode("utf-8")
     request = urllib.request.Request(
         FANTASY_COSMETIC_API_URL,
         data=payload,
@@ -461,7 +490,7 @@ class PurchaseTicketView(discord.ui.View):
         delivery = discord.Embed(
             title="Fantasy Client license",
             description=(
-                f"**Minecraft account:** {issued.get('name') or row['minecraft_username']}\n"
+                f"**Minecraft account:** {row['minecraft_username']}\n"
                 f"**Duration:** {duration_label}\n\n"
                 f"**Your license key:**\n{license_key}\n\n"
                 "Keep this key private. Do not share it with anyone."
